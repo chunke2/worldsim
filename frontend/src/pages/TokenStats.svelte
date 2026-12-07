@@ -60,18 +60,45 @@
   });
 
   function fmtNum(n) {
-    if (n == null || isNaN(Number(n))) return '-';
+    if (n == null || n === '' || isNaN(Number(n))) return '-';
     return Number(n).toLocaleString('en-US');
   }
 
+  function isLargeNum(n) {
+    return n != null && n !== '' && !isNaN(Number(n)) && Math.abs(Number(n)) >= 1_000_000;
+  }
+
+  function fmtCompactNum(n) {
+    if (n == null || n === '' || isNaN(Number(n))) return '-';
+    const num = Number(n);
+    const abs = Math.abs(num);
+    if (abs >= 1e9) return (num / 1e9).toFixed(2) + 'B';
+    if (abs >= 1e6) return (num / 1e6).toFixed(2) + 'M';
+    return fmtNum(num);
+  }
+
   function fmtUsd(n) {
-    if (n == null || isNaN(Number(n))) return '-';
+    if (n == null || n === '' || isNaN(Number(n))) return '-';
     return '$' + Number(Number(n).toFixed(4)).toLocaleString('en-US');
   }
 
   function fmtPct(n) {
-    if (n == null || isNaN(Number(n))) return '-';
-    return (Number(n) * 100).toFixed(1) + '%';
+    if (n == null || n === '') return '-';
+    if (typeof n === 'string' && n.trim().endsWith('%')) return n.trim();
+    const num = Number(n);
+    if (isNaN(num)) return String(n);
+    return (num * 100).toFixed(1) + '%';
+  }
+
+  function fmtRate(v) {
+    if (v == null || v === '') return '-';
+    if (typeof v === 'number') return fmtUsd(v);
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed) return '-';
+      return isNaN(Number(trimmed)) ? trimmed : fmtUsd(Number(trimmed));
+    }
+    return String(v);
   }
 
   function fmtTime(ts) {
@@ -143,39 +170,54 @@
     <!-- 实时消耗 -->
     <div class="card bg-base-200 shadow-sm">
       <div class="card-body">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="card-title text-base">实时消耗</h3>
-          <span class="badge badge-ghost badge-sm font-mono">{cacheDesc || '—'}</span>
+          <span class="rounded-md bg-base-100/80 px-2 py-1 text-xs font-mono text-base-content/75 max-w-full break-words leading-snug">{cacheDesc || '—'}</span>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mt-2">
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">调用次数</div>
-            <div class="stat-value text-2xl font-mono">{fmtNum(summary.total_calls)}</div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-2">
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">调用次数</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all" title={fmtNum(summary.total_calls)}>{fmtCompactNum(summary.total_calls)}</div>
+            {#if isLargeNum(summary.total_calls)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(summary.total_calls)}</div>
+            {/if}
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">输入 Token</div>
-            <div class="stat-value text-2xl font-mono">{fmtNum(summary.total_prompt_tokens)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">输入 Token</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all" title={fmtNum(summary.total_prompt_tokens)}>{fmtCompactNum(summary.total_prompt_tokens)}</div>
+            {#if isLargeNum(summary.total_prompt_tokens)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(summary.total_prompt_tokens)}</div>
+            {/if}
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">输出 Token</div>
-            <div class="stat-value text-2xl font-mono">{fmtNum(summary.total_completion_tokens)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">输出 Token</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all" title={fmtNum(summary.total_completion_tokens)}>{fmtCompactNum(summary.total_completion_tokens)}</div>
+            {#if isLargeNum(summary.total_completion_tokens)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(summary.total_completion_tokens)}</div>
+            {/if}
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">总 Token</div>
-            <div class="stat-value text-2xl font-mono text-primary">{fmtNum(summary.total_tokens)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">总 Token</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all text-primary" title={fmtNum(summary.total_tokens)}>{fmtCompactNum(summary.total_tokens)}</div>
+            {#if isLargeNum(summary.total_tokens)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(summary.total_tokens)}</div>
+            {/if}
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">缓存命中率</div>
-            <div class="stat-value text-2xl font-mono">{fmtPct(summary.cache_hit_rate)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">缓存命中率</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all">{fmtPct(summary.cache_hit_rate)}</div>
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">失败</div>
-            <div class="stat-value text-2xl font-mono {summary.failures ? 'text-warning' : ''}">{fmtNum(summary.failures)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">失败</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all {summary.failures ? 'text-warning' : ''}" title={fmtNum(summary.failures)}>{fmtCompactNum(summary.failures)}</div>
+            {#if isLargeNum(summary.failures)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(summary.failures)}</div>
+            {/if}
           </div>
         </div>
         <div class="divider my-1"></div>
         <div class="flex flex-wrap gap-3 text-sm text-base-content/70">
-          <span>缓存 Token：<span class="font-mono">{fmtNum(summary.total_cached_tokens)}</span></span>
+          <span>缓存 Token：<span class="font-mono break-all">{fmtNum(summary.total_cached_tokens)}</span></span>
         </div>
       </div>
     </div>
@@ -190,9 +232,9 @@
           <div class="space-y-3 mt-2">
             {#each spans as s}
               <div>
-                <div class="flex items-center justify-between text-sm mb-1">
-                  <span class="font-medium truncate">{s.span}</span>
-                  <span class="font-mono text-base-content/70">
+                <div class="flex items-center justify-between gap-2 text-sm mb-1">
+                  <span class="font-medium truncate min-w-0">{s.span}</span>
+                  <span class="font-mono text-base-content/70 shrink-0 whitespace-nowrap">
                     {fmtNum(s.total_tokens)} tok</span>
                 </div>
                 <!-- 条形图：整条为 token 占比，内层细分输入/输出 -->
@@ -204,11 +246,11 @@
                       title="总 token {fmtNum(s.total_tokens)}"
                     ></div>
                   </div>
-                  <span class="text-xs font-mono text-base-content/60 w-16 text-right">
+                  <span class="text-xs font-mono text-base-content/60 min-w-[4rem] shrink-0 whitespace-nowrap text-right">
                     {fmtNum(s.calls)} 次
                   </span>
                 </div>
-                <div class="flex gap-4 mt-0.5 text-xs text-base-content/50">
+                <div class="flex flex-wrap gap-x-4 gap-y-1 mt-0.5 text-xs text-base-content/50">
                   <span>输入 {fmtNum(s.prompt_tokens)}</span>
                   <span>输出 {fmtNum(s.completion_tokens)}</span>
                   {#if s.cached_tokens}
@@ -257,13 +299,13 @@
         {:else}
           <div class="flex items-end gap-1 h-40 mt-3 overflow-x-auto pb-1">
             {#each records as r}
-              <div class="flex flex-col items-center justify-end flex-1 min-w-[18px] group" title="时间：{fmtTime(r.ts)}  prompt {fmtNum(r.prompt)} / completion {fmtNum(r.completion)} / calls {fmtNum(r.calls)}">
+              <div class="flex flex-col items-center justify-end flex-1 min-w-[18px] h-full group" title="时间：{fmtTime(r.ts)}  prompt {fmtNum(r.prompt)} / completion {fmtNum(r.completion)} / calls {fmtNum(r.calls)}">
                 <div class="w-full max-w-[28px] rounded-t bg-primary/80 group-hover:bg-primary transition-colors"
                   style="height: {Math.max(2, ((r.prompt || 0) + (r.completion || 0)) / maxHistory * 100)}%"></div>
               </div>
             {/each}
           </div>
-          <div class="flex justify-between text-xs text-base-content/50 mt-1">
+          <div class="flex flex-wrap justify-between gap-2 text-xs text-base-content/50 mt-1">
             <span>{records.length ? fmtTime(records[0].ts) : ''}</span>
             <span>每格 {fmtNum(Math.round(maxHistory))} tok 峰值</span>
             <span>{records.length ? fmtTime(records[records.length - 1].ts) : ''}</span>
@@ -277,17 +319,20 @@
       <div class="card-body">
         <h3 class="card-title text-base">预估分析</h3>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-2">
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">预估 Token</div>
-            <div class="stat-value text-2xl font-mono">{fmtNum(estimate.tokens)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">预估 Token</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all" title={fmtNum(estimate.tokens)}>{fmtCompactNum(estimate.tokens)}</div>
+            {#if isLargeNum(estimate.tokens)}
+              <div class="text-[11px] font-mono tabular-nums text-base-content/50 break-all">{fmtNum(estimate.tokens)}</div>
+            {/if}
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">预估成本 (USD)</div>
-            <div class="stat-value text-2xl font-mono text-accent">{fmtUsd(estimate.usd)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">预估成本 (USD)</div>
+            <div class="text-lg xl:text-xl font-bold font-mono tabular-nums leading-tight break-all text-accent">{fmtUsd(estimate.usd)}</div>
           </div>
-          <div class="stat bg-base-100 rounded-lg py-3">
-            <div class="stat-title text-xs">费率 ($/1K tok)</div>
-            <div class="stat-value text-2xl font-mono">{fmtUsd(estimate.rate)}</div>
+          <div class="bg-base-100 rounded-lg px-3.5 py-3 min-w-0 overflow-hidden flex flex-col gap-0.5">
+            <div class="text-xs text-base-content/60 truncate">计费费率</div>
+            <div class="text-base xl:text-lg font-bold font-mono leading-tight break-words" title={fmtRate(estimate.rate)}>{fmtRate(estimate.rate)}</div>
           </div>
         </div>
       </div>

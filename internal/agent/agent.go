@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"worldsim/internal/config"
 	"worldsim/internal/fsutil"
@@ -52,8 +53,16 @@ type AgentStep struct {
 type ToolCall = story.ToolCall
 
 func RunAgentLoop(goCtx context.Context, ctx *AgentContext, userMessage string, history []AgentStep, maxSteps int) (string, []AgentStep, error) {
+	goCtx = llm.WithSpan(goCtx, "对话助理")
 	tools := getBuiltinTools()
-	toolDesc := buildToolDescriptions(tools)
+	useNativeTools := isGeminiProvider(ctx.APICfg)
+	var llmTools []llm.Tool
+	toolDesc := ""
+	if useNativeTools {
+		llmTools = buildLLMToolSchemas(tools)
+	} else {
+		toolDesc = buildToolDescriptions(tools)
+	}
 
 	systemPrompt := buildAgentSystemPrompt(ctx, toolDesc)
 
@@ -84,8 +93,16 @@ func RunAgentLoop(goCtx context.Context, ctx *AgentContext, userMessage string, 
 			messages = append(messages, llm.Message{Role: "user", Content: step.Content})
 		} else if step.Role == "assistant" {
 			if step.ToolCall != nil {
-				tcJSON, _ := json.Marshal(step.ToolCall)
-				messages = append(messages, llm.Message{Role: "assistant", Content: fmt.Sprintf("<tool_call>\n%s\n</tool_call>", string(tcJSON))})
+				if useNativeTools {
+					if i18n.NormalizeLanguage(ctx.Config.Language) == i18n.LangEN {
+						messages = append(messages, llm.Message{Role: "assistant", Content: fmt.Sprintf("[Called tool %s]", step.ToolCall.Name)})
+					} else {
+						messages = append(messages, llm.Message{Role: "assistant", Content: fmt.Sprintf("[已调用工具 %s]", step.ToolCall.Name)})
+					}
+				} else {
+					tcJSON, _ := json.Marshal(step.ToolCall)
+					messages = append(messages, llm.Message{Role: "assistant", Content: fmt.Sprintf("<tool_call>\n%s\n</tool_call>", string(tcJSON))})
+				}
 			} else {
 				messages = append(messages, llm.Message{Role: "assistant", Content: step.Content})
 			}
@@ -109,10 +126,7 @@ func RunAgentLoop(goCtx context.Context, ctx *AgentContext, userMessage string, 
 			ctx.Logger.Info(fmt.Sprintf("[Agent] 步骤 %d/%d: 消息 %d 条: %v", step+1, maxSteps, len(messages), roleSeq))
 		}
 
-		fullResp := ""
-		finishReason, err := callAgentAPI(goCtx, ctx.APICfg, messages, func(chunk string) {
-			fullResp += chunk
-		})
+		resp, err := callAgentAPI(goCtx, ctx.APICfg, messages, llmTools, func(string) {})
 		if err != nil {
 			if ctx.Logger != nil {
 				ctx.Logger.Error(fmt.Sprintf("[Agent] 步骤 %d: API 调用失败: %v", step+1, err))
@@ -120,8 +134,77 @@ func RunAgentLoop(goCtx context.Context, ctx *AgentContext, userMessage string, 
 			return "", history, agentErr(ctx, "agent.api_failed", err)
 		}
 
+		fullResp := resp.Content
+		finishReason := resp.FinishReason
+
 		if ctx.Logger != nil {
-			ctx.Logger.Info(fmt.Sprintf("[Agent] 步骤 %d: API 响应 %d 字符 (finish_reason=%s)", step+1, len(fullResp), finishReason))
+			ctx.Logger.Info(fmt.Sprintf("[Agent] 步骤 %d: API 响应 %d 字符 (finish_reason=%s, native_tool_calls=%d)", step+1, len(fullResp), finishReason, len(resp.ToolCalls)))
+		}
+
+		if len(resp.ToolCalls) > 0 {
+			normalizedCalls := make([]llm.ToolCall, len(resp.ToolCalls))
+			for idx, ltc := range resp.ToolCalls {
+				if ltc.ID == "" {
+					ltc.ID = fmt.Sprintf("call_%d_%d", step+1, idx+1)
+				}
+				if ltc.Type == "" {
+					ltc.Type = "function"
+				}
+				if strings.TrimSpace(ltc.Function.Arguments) == "" {
+					ltc.Function.Arguments = "{}"
+				}
+				normalizedCalls[idx] = ltc
+			}
+			strippedContent := stripToolCallTags(fullResp)
+			messages = append(messages, llm.Message{
+				Role:             "assistant",
+				Content:          strippedContent,
+				ReasoningContent: resp.ReasoningContent,
+				ToolCalls:        normalizedCalls,
+			})
+			for _, ltc := range normalizedCalls {
+				rawArgs := json.RawMessage(ltc.Function.Arguments)
+				if !json.Valid(rawArgs) {
+					rawArgs = json.RawMessage(`{}`)
+				}
+				agentTC := &ToolCall{Name: ltc.Function.Name, Arguments: rawArgs}
+				if ctx.Logger != nil {
+					ctx.Logger.Info(fmt.Sprintf("[Agent] 步骤 %d: 检测到原生工具调用 → %s", step+1, agentTC.Name))
+				}
+				history = append(history, AgentStep{Role: "assistant", Content: strippedContent, ToolCall: agentTC})
+				strippedContent = ""
+				if ctx.Logger != nil {
+					ctx.Logger.ToolCallStart("", agentTC.Name, string(agentTC.Arguments))
+				}
+
+				result, resultKey, resultArgs := executeTool(agentTC, tools, ctx)
+
+				if ctx.Logger != nil {
+					resultPreview := result
+					if len([]rune(resultPreview)) > 100 {
+						resultPreview = string([]rune(resultPreview)[:100]) + "..."
+					}
+					ctx.Logger.Info(fmt.Sprintf("[Agent] 步骤 %d: 工具 %s 执行完成，结果: %s", step+1, agentTC.Name, resultPreview))
+				}
+
+				history = append(history, AgentStep{
+					Role:           "tool",
+					ToolResult:     result,
+					ToolResultKey:  resultKey,
+					ToolResultArgs: resultArgs,
+				})
+
+				if ctx.Logger != nil {
+					ctx.Logger.ToolCallEnd("", agentTC.Name, story.Truncate(result, 200), resultKey, resultArgs)
+				}
+
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					ToolCallID: ltc.ID,
+					Content:    result,
+				})
+			}
+			continue
 		}
 
 		toolCall := parseToolCall(fullResp)
@@ -189,30 +272,84 @@ func RunAgentLoop(goCtx context.Context, ctx *AgentContext, userMessage string, 
 	return agentMsg(ctx, "agent.max_steps"), history, nil
 }
 
-func callAgentAPI(ctx context.Context, apiCfg *config.APIConfig, messages []llm.Message, onChunk func(string)) (finishReason string, err error) {
+func isGeminiProvider(apiCfg *config.APIConfig) bool {
+	if apiCfg == nil {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSpace(apiCfg.BaseURL))
+	model := strings.ToLower(strings.TrimSpace(apiCfg.Model))
+	return strings.Contains(base, "googleapis.com") || strings.Contains(model, "gemini")
+}
+
+func buildLLMToolSchemas(tools []Tool) []llm.Tool {
+	out := make([]llm.Tool, 0, len(tools))
+	for _, t := range tools {
+		props := map[string]any{}
+		if strings.TrimSpace(t.Parameters) != "" {
+			var example map[string]any
+			if err := json.Unmarshal([]byte(t.Parameters), &example); err == nil {
+				for k, v := range example {
+					switch val := v.(type) {
+					case bool:
+						props[k] = map[string]any{"type": "boolean"}
+					case float64:
+						props[k] = map[string]any{"type": "integer"}
+					case []any:
+						props[k] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+					case map[string]any:
+						props[k] = map[string]any{"type": "object"}
+					case string:
+						prop := map[string]any{"type": "string"}
+						if strings.TrimSpace(val) != "" {
+							prop["description"] = val
+						}
+						props[k] = prop
+					default:
+						props[k] = map[string]any{"type": "string"}
+					}
+				}
+			}
+		}
+		schemaBytes, _ := json.Marshal(map[string]any{
+			"type":       "object",
+			"properties": props,
+		})
+		out = append(out, llm.Tool{
+			Type: "function",
+			Function: llm.ToolFunction{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  schemaBytes,
+			},
+		})
+	}
+	return out
+}
+
+func callAgentAPI(ctx context.Context, apiCfg *config.APIConfig, messages []llm.Message, llmTools []llm.Tool, onChunk func(string)) (llm.CompletionResult, error) {
 	// Agent 调用需要足够的输出 token 来生成工具调用 JSON。
 	// 如果用户未设置或设置过低，使用 8192 作为下限。
 	agentCfg := *apiCfg
 	agentCfg.MaxTokens = agentEffectiveMaxTokens(apiCfg)
 
-	result, err := llm.CallAPIStreamMessages(ctx, &agentCfg, messages, onChunk)
+	result, err := llm.CallAPIStreamMessagesWithTools(ctx, &agentCfg, messages, llmTools, onChunk)
 	if err == nil {
-		return result.FinishReason, nil
+		return result, nil
 	}
 	if ctx.Err() != nil {
-		return "", err
+		return llm.CompletionResult{}, err
 	}
-	syncResult, err2 := llm.CallAPIMessagesSync(ctx, &agentCfg, messages)
+	syncResult, err2 := llm.CallAPIMessagesSyncWithTools(ctx, &agentCfg, messages, llmTools)
 	if err2 != nil {
-		return "", err
+		return llm.CompletionResult{}, fmt.Errorf("流式失败（%v）；同步回退失败：%w", err, err2)
 	}
-	if syncResult.Content == "" {
-		return "", fmt.Errorf("API 返回空响应: %v", err)
+	if syncResult.Content == "" && len(syncResult.ToolCalls) == 0 {
+		return llm.CompletionResult{}, fmt.Errorf("流式失败（%v）；同步回退返回空内容（finish_reason=%s）", err, syncResult.FinishReason)
 	}
-	if onChunk != nil {
+	if onChunk != nil && syncResult.Content != "" {
 		onChunk(syncResult.Content)
 	}
-	return syncResult.FinishReason, nil
+	return syncResult, nil
 }
 
 // agentEffectiveMaxTokens returns the max_tokens floor used for Agent API calls.
@@ -300,6 +437,7 @@ func buildAgentSystemPromptZH(ctx *AgentContext, toolDesc string) string {
 		sb.WriteString(fmt.Sprintf("角色数: %d\n", len(ctx.Settings.Characters)))
 		sb.WriteString(fmt.Sprintf("世界观条目: %d\n", len(ctx.Settings.Worldview)))
 		sb.WriteString(fmt.Sprintf("组织数: %d\n", len(ctx.Settings.Organizations)))
+		sb.WriteString(fmt.Sprintf("副本/核心场景数: %d\n", len(ctx.Settings.Scenes)))
 	}
 
 	if ctx.ContextPage != "" {
@@ -325,29 +463,36 @@ func buildAgentSystemPromptZH(ctx *AgentContext, toolDesc string) string {
 	enabledSkills := story.GetEnabledSkills(ctx.Skills, ctx.Config.SkillConfig)
 	if len(enabledSkills) > 0 {
 		sb.WriteString("## 已启用技能\n")
-		sb.WriteString(story.FormatSkillsContent(enabledSkills))
+		sb.WriteString(story.FormatAgentSkillsSummary(enabledSkills))
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("## 可用工具\n")
-	sb.WriteString(toolDesc)
-	sb.WriteString("\n\n")
+	if toolDesc != "" {
+		sb.WriteString("## 可用工具\n")
+		sb.WriteString(toolDesc)
+		sb.WriteString("\n\n")
+	}
 
-	sb.WriteString("## 工具调用格式\n")
-	sb.WriteString("当需要调用工具时，严格使用以下格式。注意：必须是合法的JSON，不要用XML标签包裹：\n")
-	sb.WriteString("<tool_call>\n")
-	sb.WriteString(`{"name": "工具名称", "arguments": {"参数名": "参数值"}}`)
-	sb.WriteString("\n</tool_call>\n\n")
-	sb.WriteString("正确示例：\n")
-	sb.WriteString("<tool_call>\n")
-	sb.WriteString(`{"name": "search_project", "arguments": {"query": "人物"}}`)
-	sb.WriteString("\n</tool_call>\n\n")
-	sb.WriteString("错误示例（不要这样写）：\n")
-	sb.WriteString("- 不要在 tool_call 标签内使用 arguments 等XML标签\n")
-	sb.WriteString("- 不要在 tool_call 标签外写工具调用JSON\n")
-	sb.WriteString("- 不要输出多个 tool_call 标签\n")
-	sb.WriteString("一次只能调用一个工具。等收到工具结果后再继续。\n")
-	sb.WriteString("当不需要调用工具时，直接回复用户即可。\n\n")
+	if isGeminiProvider(ctx.APICfg) {
+		sb.WriteString("## 工具调用格式\n")
+		sb.WriteString("当需要调用工具时，请直接通过标准函数调用（function calling）调用已声明的工具；每次优先调用一个工具，拿到返回结果后再继续。不需要调用工具时，直接用自然语言回复用户。\n\n")
+	} else {
+		sb.WriteString("## 工具调用格式\n")
+		sb.WriteString("当需要调用工具时，严格使用以下格式。注意：必须是合法的JSON，不要用XML标签包裹：\n")
+		sb.WriteString("<tool_call>\n")
+		sb.WriteString(`{"name": "工具名称", "arguments": {"参数名": "参数值"}}`)
+		sb.WriteString("\n</tool_call>\n\n")
+		sb.WriteString("正确示例：\n")
+		sb.WriteString("<tool_call>\n")
+		sb.WriteString(`{"name": "search_project", "arguments": {"query": "人物"}}`)
+		sb.WriteString("\n</tool_call>\n\n")
+		sb.WriteString("错误示例（不要这样写）：\n")
+		sb.WriteString("- 不要在 tool_call 标签内使用 arguments 等XML标签\n")
+		sb.WriteString("- 不要在 tool_call 标签外写工具调用JSON\n")
+		sb.WriteString("- 不要输出多个 tool_call 标签\n")
+		sb.WriteString("一次只能调用一个工具。等收到工具结果后再继续。\n")
+		sb.WriteString("当不需要调用工具时，直接回复用户即可。\n\n")
+	}
 
 	sb.WriteString("## 安全规则（最高优先级，违反将造成用户数据永久丢失）\n")
 	sb.WriteString("1. **修改 ≠ 删除**。当用户要求「修改/调整/润色/修正某一章」时，必须且只能使用 revise_chapter 工具（通过 num 参数指定章节号）。绝对禁止通过 delete_chapter / delete_chapters_from / delete_outline / reset_progress 来实现任何形式的「修改」需求。\n")
@@ -369,7 +514,11 @@ func buildAgentSystemPromptZH(ctx *AgentContext, toolDesc string) string {
 
 	sb.WriteString("## 重要规则\n")
 	sb.WriteString("- 异步工具（如 generate_outline、generate_chapter 等）会立即返回「任务已启动」，任务结果通过日志推送到界面。你必须先调用工具，收到工具结果后才能告知用户任务已启动。绝对不要在没有调用工具的情况下输出「请等待」「请耐心等待」「请稍等」「正在生成」等文字——如果用户请求的操作你无法完成，直接说明原因即可。\n")
-	sb.WriteString("- 调用工具时，**不要输出任何解释文字**，直接输出 <tool_call> 标签。解释放在收到工具结果之后。\n")
+	if isGeminiProvider(ctx.APICfg) {
+		sb.WriteString("- 调用工具时不要输出多余解释文字，直接发起函数调用；解释放在收到工具结果之后。\n")
+	} else {
+		sb.WriteString("- 调用工具时，**不要输出任何解释文字**，直接输出 <tool_call> 标签。解释放在收到工具结果之后。\n")
+	}
 	sb.WriteString("- 当用户提交故事配置时（如「请更新以下故事配置」），使用 update_project_config 工具。\n")
 	sb.WriteString("- 当用户提交写作风格或故事梗概的更新时（如「请更新写作风格:」或「请更新故事梗概:」），使用 update_project_config 工具保存对应字段。\n")
 	sb.WriteString(fmt.Sprintf("- **故事梗概撰写**：根据全书计划总字数，梗概建议 %d–%d 字。从对话中提炼梗概时，尽可能保留用户描述的情节线、人物关系、关键转折、世界观与设定细节，不要过度压缩成几句泛泛之谈；篇幅越长的小说需要更详尽的梗概才能支撑后续大纲与写作。\n", synMin, synMax))
@@ -406,6 +555,7 @@ func buildAgentSystemPromptEN(ctx *AgentContext, toolDesc string) string {
 		sb.WriteString(fmt.Sprintf("Characters: %d\n", len(ctx.Settings.Characters)))
 		sb.WriteString(fmt.Sprintf("Worldview entries: %d\n", len(ctx.Settings.Worldview)))
 		sb.WriteString(fmt.Sprintf("Organisations: %d\n", len(ctx.Settings.Organizations)))
+		sb.WriteString(fmt.Sprintf("Scenes/Domains: %d\n", len(ctx.Settings.Scenes)))
 	}
 
 	if ctx.ContextPage != "" {
@@ -431,29 +581,36 @@ func buildAgentSystemPromptEN(ctx *AgentContext, toolDesc string) string {
 	enabledSkills := story.GetEnabledSkills(ctx.Skills, ctx.Config.SkillConfig)
 	if len(enabledSkills) > 0 {
 		sb.WriteString("## Enabled skills\n")
-		sb.WriteString(story.FormatSkillsContent(enabledSkills))
+		sb.WriteString(story.FormatAgentSkillsSummary(enabledSkills))
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("## Available tools\n")
-	sb.WriteString(toolDesc)
-	sb.WriteString("\n\n")
+	if toolDesc != "" {
+		sb.WriteString("## Available tools\n")
+		sb.WriteString(toolDesc)
+		sb.WriteString("\n\n")
+	}
 
-	sb.WriteString("## Tool-call format\n")
-	sb.WriteString("When you need to call a tool, use this exact format. The payload must be valid JSON; do not wrap arguments in XML tags:\n")
-	sb.WriteString("<tool_call>\n")
-	sb.WriteString(`{"name": "tool_name", "arguments": {"arg_name": "arg_value"}}`)
-	sb.WriteString("\n</tool_call>\n\n")
-	sb.WriteString("Correct example:\n")
-	sb.WriteString("<tool_call>\n")
-	sb.WriteString(`{"name": "search_project", "arguments": {"query": "character"}}`)
-	sb.WriteString("\n</tool_call>\n\n")
-	sb.WriteString("Incorrect examples (do NOT do this):\n")
-	sb.WriteString("- Do not use XML tags such as <arguments> inside <tool_call>\n")
-	sb.WriteString("- Do not write tool-call JSON outside the <tool_call> tag\n")
-	sb.WriteString("- Do not emit multiple <tool_call> tags at once\n")
-	sb.WriteString("Call one tool at a time. Wait for the tool result before continuing.\n")
-	sb.WriteString("If no tool is needed, just reply directly to the user.\n\n")
+	if isGeminiProvider(ctx.APICfg) {
+		sb.WriteString("## Tool-call format\n")
+		sb.WriteString("When you need a tool, invoke one of the declared functions via native function calling; prefer calling one tool at a time and wait for the tool result before continuing. If no tool is needed, reply directly in natural language.\n\n")
+	} else {
+		sb.WriteString("## Tool-call format\n")
+		sb.WriteString("When you need to call a tool, use this exact format. The payload must be valid JSON; do not wrap arguments in XML tags:\n")
+		sb.WriteString("<tool_call>\n")
+		sb.WriteString(`{"name": "tool_name", "arguments": {"arg_name": "arg_value"}}`)
+		sb.WriteString("\n</tool_call>\n\n")
+		sb.WriteString("Correct example:\n")
+		sb.WriteString("<tool_call>\n")
+		sb.WriteString(`{"name": "search_project", "arguments": {"query": "character"}}`)
+		sb.WriteString("\n</tool_call>\n\n")
+		sb.WriteString("Incorrect examples (do NOT do this):\n")
+		sb.WriteString("- Do not use XML tags such as <arguments> inside <tool_call>\n")
+		sb.WriteString("- Do not write tool-call JSON outside the <tool_call> tag\n")
+		sb.WriteString("- Do not emit multiple <tool_call> tags at once\n")
+		sb.WriteString("Call one tool at a time. Wait for the tool result before continuing.\n")
+		sb.WriteString("If no tool is needed, just reply directly to the user.\n\n")
+	}
 
 	sb.WriteString("## Safety rules (highest priority — violating them causes permanent user-data loss)\n")
 	sb.WriteString("1. **Edit != Delete**. When the user asks to \"revise/adjust/polish/fix chapter N\", you MUST use the revise_chapter tool (pass the chapter number via the num argument). NEVER use delete_chapter / delete_chapters_from / delete_outline / reset_progress to satisfy any kind of \"edit\" request.\n")
@@ -475,7 +632,11 @@ func buildAgentSystemPromptEN(ctx *AgentContext, toolDesc string) string {
 
 	sb.WriteString("## Important rules\n")
 	sb.WriteString("- Async tools (generate_outline, generate_chapter, etc.) return \"task started\" immediately; results are pushed to the UI via logs. You MUST call the tool first and tell the user it has started only after receiving the tool result. Never output \"please wait\", \"hold on\", \"generating now\", or similar text without actually calling a tool — if you cannot fulfil the request, just explain why.\n")
-	sb.WriteString("- When calling a tool, **output NO explanatory text** — emit the <tool_call> tag directly. Explain after you receive the tool result.\n")
+	if isGeminiProvider(ctx.APICfg) {
+		sb.WriteString("- When calling a tool, output NO explanatory text — invoke the function call directly. Explain after you receive the tool result.\n")
+	} else {
+		sb.WriteString("- When calling a tool, **output NO explanatory text** — emit the <tool_call> tag directly. Explain after you receive the tool result.\n")
+	}
 	sb.WriteString("- When the user submits a story-config update (e.g. \"please update the following story config\"), use update_project_config.\n")
 	sb.WriteString("- When the user submits a writing-style or synopsis update (e.g. \"please update writing style:\" or \"please update synopsis:\"), use update_project_config to save the corresponding field.\n")
 	sb.WriteString(fmt.Sprintf("- **Writing the synopsis**: Scale length to the planned total book size; aim for %d–%d characters. When distilling the user's conversation into a synopsis, preserve plot threads, character relationships, key turning points, and world-building details as much as possible — do not over-compress into a few generic sentences. Longer novels need a richer synopsis to support outline and chapter generation.\n", synMin, synMax))
@@ -499,7 +660,13 @@ func buildToolDescriptions(tools []Tool) string {
 	return sb.String()
 }
 
-// stripToolCallTags removes <tool_call>...</tool_call> blocks from content,
+var (
+	reDSMLBlock  = regexp.MustCompile(`(?s)<\s*[|｜\s]*DSML[|｜\s]*(?:function_)?calls>.*?(?:</\s*[|｜\s]*DSML[|｜\s]*(?:function_)?calls>|</tool_call>|$)`)
+	reDSMLInvoke = regexp.MustCompile(`(?s)<\s*[|｜\s]*DSML[|｜\s]*invoke\s+name="([^"]+)"\s*>(.*?)(?:</\s*[|｜\s]*DSML[|｜\s]*invoke>|</tool_call>|$)`)
+	reDSMLParam  = regexp.MustCompile(`(?s)<\s*[|｜\s]*DSML[|｜\s]*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</\s*[|｜\s]*DSML[|｜\s]*parameter>`)
+)
+
+// stripToolCallTags removes <tool_call>...</tool_call> and DSML blocks from content,
 // leaving only the surrounding text. Prevents duplicate rendering in the
 // chat UI (which renders tool calls from both m.tool_calls and m.content).
 func stripToolCallTags(content string) string {
@@ -518,7 +685,52 @@ func stripToolCallTags(content string) string {
 		}
 		remaining = remaining[start+end+len("</tool_call>"):]
 	}
-	return strings.TrimSpace(result.String())
+	cleaned := reDSMLBlock.ReplaceAllString(result.String(), "")
+	return strings.TrimSpace(cleaned)
+}
+
+func parseToolCallFromDSML(content string) *ToolCall {
+	m := reDSMLInvoke.FindStringSubmatch(content)
+	if len(m) < 3 {
+		return nil
+	}
+	name := strings.TrimSpace(m[1])
+	if name == "" {
+		return nil
+	}
+	body := m[2]
+	paramMatches := reDSMLParam.FindAllStringSubmatch(body, -1)
+	if len(paramMatches) == 0 {
+		return &ToolCall{Name: name, Arguments: json.RawMessage(`{}`)}
+	}
+	if len(paramMatches) == 1 && paramMatches[0][1] == "arguments" {
+		raw := strings.TrimSpace(paramMatches[0][3])
+		if json.Valid([]byte(raw)) && (strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[")) {
+			return &ToolCall{Name: name, Arguments: json.RawMessage(raw)}
+		}
+	}
+	argsMap := make(map[string]any, len(paramMatches))
+	for _, pm := range paramMatches {
+		key := strings.TrimSpace(pm[1])
+		if key == "" {
+			continue
+		}
+		isStr := pm[2]
+		valStr := strings.TrimSpace(pm[3])
+		if isStr == "false" {
+			var parsed any
+			if err := json.Unmarshal([]byte(valStr), &parsed); err == nil {
+				argsMap[key] = parsed
+				continue
+			}
+		}
+		argsMap[key] = valStr
+	}
+	argsJSON, err := json.Marshal(argsMap)
+	if err != nil {
+		return nil
+	}
+	return &ToolCall{Name: name, Arguments: argsJSON}
 }
 
 func parseToolCall(content string) *ToolCall {
@@ -526,6 +738,9 @@ func parseToolCall(content string) *ToolCall {
 
 	idx := strings.Index(content, "<tool_call>")
 	if idx == -1 {
+		if tc := parseToolCallFromDSML(content); tc != nil {
+			return tc
+		}
 		if tc := parseToolCallFunctionName(content); tc != nil {
 			return tc
 		}
@@ -557,6 +772,9 @@ func parseToolCall(content string) *ToolCall {
 
 	// 尝试 XML 格式解析（<name>...</name> + <arguments>...</arguments>）
 	if tc := parseToolCallFromXML(inner); tc != nil {
+		return tc
+	}
+	if tc := parseToolCallFromDSML(inner); tc != nil {
 		return tc
 	}
 
@@ -822,6 +1040,48 @@ func getBuiltinTools() []Tool {
 					result.WriteString(fmt.Sprintf("【%s】(ID:%s, 类型:%s)\n  %s\n", o.Name, o.ID, o.Type, o.Description))
 					if len(o.Members) > 0 {
 						result.WriteString(fmt.Sprintf("  成员IDs: %s\n", strings.Join(o.Members, ", ")))
+					}
+					result.WriteString("\n")
+				}
+				return result.String(), nil
+			},
+		},
+		{
+			Name:        "read_scenes",
+			Description: "获取副本 / 核心场景列表",
+			Parameters:  `{}`,
+			Execute: func(args json.RawMessage, ctx *AgentContext) (string, error) {
+				if ctx.Settings == nil || len(ctx.Settings.Scenes) == 0 {
+					return agentMsg(ctx, "agent.no_scenes"), nil
+				}
+
+				var result strings.Builder
+				for _, s := range ctx.Settings.Scenes {
+					result.WriteString(fmt.Sprintf("【%s】(ID:%s", s.Name, s.ID))
+					if s.Tier != "" {
+						result.WriteString(fmt.Sprintf(", 阶位/类型:%s", s.Tier))
+					}
+					result.WriteString(")\n")
+					if s.ArcRef != "" {
+						result.WriteString(fmt.Sprintf("  关联卷章: %s\n", s.ArcRef))
+					}
+					if s.Scale != "" {
+						result.WriteString(fmt.Sprintf("  空间与结构: %s\n", s.Scale))
+					}
+					if s.Rules != "" {
+						result.WriteString(fmt.Sprintf("  核心规则与出口: %s\n", s.Rules))
+					}
+					if s.Entities != "" {
+						result.WriteString(fmt.Sprintf("  怪物与关键角色: %s\n", s.Entities))
+					}
+					if s.Rewards != "" {
+						result.WriteString(fmt.Sprintf("  产出与资源: %s\n", s.Rewards))
+					}
+					if s.Tags != "" {
+						result.WriteString(fmt.Sprintf("  触发关键词: %s\n", s.Tags))
+					}
+					if s.Notes != "" {
+						result.WriteString(fmt.Sprintf("  备注与红线: %s\n", s.Notes))
 					}
 					result.WriteString("\n")
 				}
@@ -1715,6 +1975,117 @@ func getBuiltinTools() []Tool {
 					}
 				}
 				return agentMsg(ctx, "agent.organization_not_found", params.ID), nil
+			},
+		},
+		{
+			Name:        "create_scene",
+			Description: "创建副本 / 核心场景",
+			Parameters:  `{"name": "名称", "tier": "阶位/类型", "arc_ref": "关联卷章", "scale": "空间与结构", "rules": "核心规则与出口", "entities": "怪物与关键角色", "rewards": "产出与资源", "tags": "触发关键词(逗号分隔)", "notes": "备注与红线"}`,
+			Execute: func(args json.RawMessage, ctx *AgentContext) (string, error) {
+				var s story.Scene
+				if err := json.Unmarshal(args, &s); err != nil {
+					return "", agentErr(ctx, "invalid_json", err)
+				}
+				s.Name = strings.TrimSpace(s.Name)
+				if s.Name == "" {
+					return "", agentErr(ctx, "scene_name_empty")
+				}
+				s.ID = ctx.Settings.NextSceneID()
+				ctx.Settings.Scenes = append(ctx.Settings.Scenes, s)
+				if err := story.SaveProjectSettings(ctx.SettingsPath, ctx.Settings); err != nil {
+					return "", agentErr(ctx, "save_failed", err)
+				}
+				if ctx.Logger != nil {
+					ctx.Logger.SettingsUpdated()
+				}
+				return agentMsg(ctx, "agent.scene_created", s.Name, s.ID), nil
+			},
+		},
+		{
+			Name:        "update_scene",
+			Description: "更新副本 / 核心场景信息",
+			Parameters:  `{"id": "场景ID或名称", "name": "", "tier": "", "arc_ref": "", "scale": "", "rules": "", "entities": "", "rewards": "", "tags": "", "notes": ""}`,
+			Execute: func(args json.RawMessage, ctx *AgentContext) (string, error) {
+				var params struct {
+					ID       string  `json:"id"`
+					Name     *string `json:"name"`
+					Tier     *string `json:"tier"`
+					ArcRef   *string `json:"arc_ref"`
+					Scale    *string `json:"scale"`
+					Rules    *string `json:"rules"`
+					Entities *string `json:"entities"`
+					Rewards  *string `json:"rewards"`
+					Tags     *string `json:"tags"`
+					Notes    *string `json:"notes"`
+				}
+				if err := json.Unmarshal(args, &params); err != nil {
+					return "", agentErr(ctx, "invalid_json", err)
+				}
+				for i, s := range ctx.Settings.Scenes {
+					if s.ID == params.ID || s.Name == params.ID {
+						if params.Name != nil && strings.TrimSpace(*params.Name) != "" {
+							ctx.Settings.Scenes[i].Name = strings.TrimSpace(*params.Name)
+						}
+						if params.Tier != nil {
+							ctx.Settings.Scenes[i].Tier = *params.Tier
+						}
+						if params.ArcRef != nil {
+							ctx.Settings.Scenes[i].ArcRef = *params.ArcRef
+						}
+						if params.Scale != nil {
+							ctx.Settings.Scenes[i].Scale = *params.Scale
+						}
+						if params.Rules != nil {
+							ctx.Settings.Scenes[i].Rules = *params.Rules
+						}
+						if params.Entities != nil {
+							ctx.Settings.Scenes[i].Entities = *params.Entities
+						}
+						if params.Rewards != nil {
+							ctx.Settings.Scenes[i].Rewards = *params.Rewards
+						}
+						if params.Tags != nil {
+							ctx.Settings.Scenes[i].Tags = *params.Tags
+						}
+						if params.Notes != nil {
+							ctx.Settings.Scenes[i].Notes = *params.Notes
+						}
+						if err := story.SaveProjectSettings(ctx.SettingsPath, ctx.Settings); err != nil {
+							return "", agentErr(ctx, "save_failed", err)
+						}
+						if ctx.Logger != nil {
+							ctx.Logger.SettingsUpdated()
+						}
+						return agentMsg(ctx, "agent.scene_updated", ctx.Settings.Scenes[i].Name), nil
+					}
+				}
+				return agentMsg(ctx, "agent.scene_not_found", params.ID), nil
+			},
+		},
+		{
+			Name:        "delete_scene",
+			Description: "删除副本 / 核心场景",
+			Parameters:  `{"id": "场景ID或名称"}`,
+			Execute: func(args json.RawMessage, ctx *AgentContext) (string, error) {
+				var params struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(args, &params); err != nil {
+					return "", agentErr(ctx, "invalid_json", err)
+				}
+				for i, s := range ctx.Settings.Scenes {
+					if s.ID == params.ID || s.Name == params.ID {
+						ctx.Settings.Scenes = append(ctx.Settings.Scenes[:i], ctx.Settings.Scenes[i+1:]...)
+						if err := story.SaveProjectSettings(ctx.SettingsPath, ctx.Settings); err != nil {
+							return "", agentErr(ctx, "save_failed", err)
+						}
+						if ctx.Logger != nil {
+							ctx.Logger.SettingsUpdated()
+						}
+						return agentMsg(ctx, "agent.scene_deleted", s.Name), nil
+					}
+				}
+				return agentMsg(ctx, "agent.scene_not_found", params.ID), nil
 			},
 		},
 		{

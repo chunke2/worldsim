@@ -29,9 +29,10 @@ type FunctionCall struct {
 
 // ToolCall 是模型返回的一条工具调用。
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function FunctionCall `json:"function"`
+	ID           string          `json:"id"`
+	Type         string          `json:"type"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"` // 透传 Gemini thought_signature 等扩展签名字段
+	Function     FunctionCall    `json:"function"`
 }
 
 // objSchema 便捷构造一个简单的 JSON 对象参数 Schema。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"worldsim/internal/config"
 	"worldsim/internal/i18n"
@@ -33,7 +34,7 @@ func parseOutlineResponse(rawResp string) (*OutlineResponse, error) {
 	return &resp, nil
 }
 
-func generateOutline(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, settings *ProjectSettings, skills []Skill, logger *sse.LogBroadcaster) (*OutlineResponse, error) {
+func generateOutline(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, settings *ProjectSettings, projectDir string, skills []Skill, logger *sse.LogBroadcaster) (*OutlineResponse, error) {
 	chapterCountStr := fmt.Sprintf("%d", cfg.Story.ChapterCount)
 	targetWordsStr := fmt.Sprintf("%d", cfg.Story.TargetWordsPerChapter)
 	data := mergeOutlinePromptData(map[string]string{
@@ -53,6 +54,7 @@ func generateOutline(ctx context.Context, apiCfg *config.APIConfig, cfg *config.
 	for attempt := 0; attempt < outlineGenMaxAttempts; attempt++ {
 		userPrompt := finalizeOutlinePrompt(cfg.Prompts.OutlineGeneration,
 			config.RenderPrompt(cfg.Prompts.OutlineGeneration, data), cfg, settings, skills)
+		userPrompt = appendOutlineAuthoritativeContext(userPrompt, projectDir, settings, cfg.Language)
 		if attempt > 0 {
 			userPrompt += formatShortOutlineRetryFeedback(lastShort, minLen, cfg.Language)
 		}
@@ -95,7 +97,7 @@ func intSliceToStr(nums []int) []string {
 	return out
 }
 
-func generateOutlineChaptersOnly(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, settings *ProjectSettings, template string, baseData map[string]string, skills []Skill, logger *sse.LogBroadcaster) ([]OutlineChapter, error) {
+func generateOutlineChaptersOnly(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, settings *ProjectSettings, projectDir string, template string, baseData map[string]string, skills []Skill, logger *sse.LogBroadcaster) ([]OutlineChapter, error) {
 	data := mergeOutlinePromptData(baseData, cfg, settings)
 	systemPrompt := i18n.SystemPromptFor(cfg.Language, "outline_editor_json")
 	minLen, _ := calcOutlineLengthRange(cfg.Story.TargetWordsPerChapter)
@@ -104,6 +106,7 @@ func generateOutlineChaptersOnly(ctx context.Context, apiCfg *config.APIConfig, 
 	var lastShort []int
 	for attempt := 0; attempt < outlineGenMaxAttempts; attempt++ {
 		userPrompt := finalizeOutlinePrompt(template, config.RenderPrompt(template, data), cfg, settings, skills)
+		userPrompt = appendOutlineAuthoritativeContext(userPrompt, projectDir, settings, cfg.Language)
 		if attempt > 0 {
 			userPrompt += formatShortOutlineRetryFeedback(lastShort, minLen, cfg.Language)
 		}
@@ -171,6 +174,7 @@ func reviseOutline(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Co
 	for attempt := 0; attempt < outlineGenMaxAttempts; attempt++ {
 		userPrompt := finalizeOutlinePrompt(cfg.Prompts.OutlineRevision,
 			config.RenderPrompt(cfg.Prompts.OutlineRevision, data), cfg, settings, skills)
+		userPrompt = appendOutlineAuthoritativeContext(userPrompt, filepath.Dir(progressPath), settings, lang)
 		if attempt > 0 {
 			userPrompt += formatShortOutlineRetryFeedback(lastShort, minLen, lang)
 		}
@@ -238,6 +242,7 @@ func cleanJSONResponse(s string) string {
 }
 
 func GenerateOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, settings *ProjectSettings, progressPath, cfgPath string, skills []Skill, logger *sse.LogBroadcaster) error {
+	ctx = llm.WithSpan(ctx, "大纲生成")
 	if err := llm.ValidateConfig(apiCfg); err != nil {
 		return err
 	}
@@ -249,7 +254,7 @@ func GenerateOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 
 	logger.StepInfo(1, 2, "正在调用 AI 生成大纲...")
 
-	outlineResp, err := generateOutline(ctx, apiCfg, cfg, settings, skills, logger)
+	outlineResp, err := generateOutline(ctx, apiCfg, cfg, settings, filepath.Dir(progressPath), skills, logger)
 	if err != nil {
 		return fmt.Errorf("生成大纲失败: %w", err)
 	}
@@ -367,7 +372,7 @@ func GenerateContinuationOutline(ctx context.Context, apiCfg *config.APIConfig, 
 
 	startNum := len(state.Chapters) + 1
 
-	chapters, err := generateOutlineChaptersOnly(ctx, apiCfg, cfg, settings, cfg.Prompts.ContinuationOutlineGeneration, map[string]string{
+	chapters, err := generateOutlineChaptersOnly(ctx, apiCfg, cfg, settings, filepath.Dir(progressPath), cfg.Prompts.ContinuationOutlineGeneration, map[string]string{
 		"Title":           state.Title,
 		"StoryType":       snapshot.Type,
 		"CorePrompt":      state.CorePrompt,

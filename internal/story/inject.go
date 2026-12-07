@@ -32,7 +32,7 @@ func buildOutlineConstraintsForLang(state *Progress, idx int, lang string) strin
 				if i18n.NormalizeLanguage(lang) == i18n.LangEN {
 					past.WriteString(fmt.Sprintf("[Arc \"%s\" (ch.%d-%d) summary] %s\n", arc.Title, arc.StartCh, arc.EndCh, arc.Summary))
 				} else {
-					past.WriteString(fmt.Sprintf("【《%s》卷（第%d~%d章）卷摘要】%s\n", arc.Title, arc.StartCh, arc.EndCh, arc.Summary))
+					past.WriteString(fmt.Sprintf("【《%s》卷（第%d-%d章）卷摘要】%s\n", arc.Title, arc.StartCh, arc.EndCh, arc.Summary))
 				}
 				lastArc = arc
 			}
@@ -133,6 +133,40 @@ func buildHistorySummaryForLang(state *Progress, idx int, lang string) string {
 	return history
 }
 
+func buildCharNameByID(settings *ProjectSettings) map[string]string {
+	m := make(map[string]string)
+	if settings == nil {
+		return m
+	}
+	for _, c := range settings.Characters {
+		if c.ID != "" && c.Name != "" {
+			m[c.ID] = c.Name
+		}
+	}
+	return m
+}
+
+func matchesTagList(text, tags string) bool {
+	if text == "" || tags == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(tags, func(r rune) bool {
+		switch r {
+		case ',', '，', '、', ';', '；', '/':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" && strings.Contains(text, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildCharacterContextForLang returns structured character details injected into writing prompts.
 func buildCharacterContextForLang(settings *ProjectSettings, chapterOutline, lang string) string {
 	var sb strings.Builder
@@ -149,7 +183,15 @@ func buildCharacterContextForLang(settings *ProjectSettings, chapterOutline, lan
 		}
 
 		en := i18n.NormalizeLanguage(lang) == i18n.LangEN
+		selectedIDs := make(map[string]bool, len(relevant))
+		selectedNames := make(map[string]bool, len(relevant))
 		for _, c := range relevant {
+			if c.ID != "" {
+				selectedIDs[c.ID] = true
+			}
+			if c.Name != "" {
+				selectedNames[StripNameMarks(c.Name)] = true
+			}
 			sb.WriteString(fmt.Sprintf("【%s】", c.Name))
 			if c.Age != "" {
 				if en {
@@ -182,6 +224,38 @@ func buildCharacterContextForLang(settings *ProjectSettings, chapterOutline, lan
 			}
 			sb.WriteString("\n")
 		}
+
+		if len(settings.Relations) > 0 {
+			charNames := buildCharNameByID(settings)
+			var relLines []string
+			for _, r := range settings.Relations {
+				srcMatch := selectedIDs[r.SourceID] || selectedNames[StripNameMarks(r.SourceID)]
+				tgtMatch := selectedIDs[r.TargetID] || selectedNames[StripNameMarks(r.TargetID)]
+				if !srcMatch && !tgtMatch {
+					continue
+				}
+				srcName := charNames[r.SourceID]
+				if srcName == "" {
+					srcName = r.SourceID
+				}
+				tgtName := charNames[r.TargetID]
+				if tgtName == "" {
+					tgtName = r.TargetID
+				}
+				relLines = append(relLines, fmt.Sprintf("- %s → %s: %s", srcName, tgtName, r.Label))
+			}
+			if len(relLines) > 0 {
+				if en {
+					sb.WriteString("[Character relations]\n")
+				} else {
+					sb.WriteString("【相关人物关系】\n")
+				}
+				for _, l := range relLines {
+					sb.WriteString(l + "\n")
+				}
+				sb.WriteString("\n")
+			}
+		}
 	}
 
 	if derived := buildOutlineDerivedCharacterContext(chapterOutline, settings, lang); derived != "" {
@@ -199,21 +273,30 @@ func buildWorldviewContextForLang(settings *ProjectSettings, chapterOutline, lan
 	var sb strings.Builder
 
 	if len(settings.Worldview) > 0 {
-		var relevant []WorldviewEntry
+		var alwaysRules, otherEntries, matchedOthers []WorldviewEntry
 		for _, w := range settings.Worldview {
-			if strings.Contains(chapterOutline, w.Name) || strings.Contains(chapterOutline, w.Category) {
-				relevant = append(relevant, w)
+			if w.Category == "rule" {
+				alwaysRules = append(alwaysRules, w)
+				continue
+			}
+			otherEntries = append(otherEntries, w)
+			if strings.Contains(chapterOutline, w.Name) || strings.Contains(chapterOutline, w.Category) || matchesTagList(chapterOutline, w.Tags) {
+				matchedOthers = append(matchedOthers, w)
 			}
 		}
-		if len(relevant) == 0 {
-			relevant = settings.Worldview
+		if len(matchedOthers) == 0 {
+			matchedOthers = otherEntries
 		}
+		relevant := make([]WorldviewEntry, 0, len(alwaysRules)+len(matchedOthers))
+		relevant = append(relevant, alwaysRules...)
+		relevant = append(relevant, matchedOthers...)
 		for _, w := range relevant {
 			sb.WriteString(fmt.Sprintf("【%s】(%s)\n  %s\n\n", w.Name, w.Category, w.Description))
 		}
 	}
 
 	if len(settings.Organizations) > 0 {
+		charNames := buildCharNameByID(settings)
 		var relevantOrgs []Organization
 		for _, o := range settings.Organizations {
 			if strings.Contains(chapterOutline, o.Name) {
@@ -224,15 +307,84 @@ func buildWorldviewContextForLang(settings *ProjectSettings, chapterOutline, lan
 			relevantOrgs = settings.Organizations
 		}
 		for _, o := range relevantOrgs {
+			var resolvedMembers []string
+			for _, m := range o.Members {
+				if name := charNames[m]; name != "" {
+					resolvedMembers = append(resolvedMembers, name)
+				} else {
+					resolvedMembers = append(resolvedMembers, m)
+				}
+			}
 			if en {
 				sb.WriteString(fmt.Sprintf("[Organization: %s] (%s)\n  %s\n", o.Name, o.Type, o.Description))
-				if len(o.Members) > 0 {
-					sb.WriteString(fmt.Sprintf("  Member IDs: %s\n", strings.Join(o.Members, ", ")))
+				if len(resolvedMembers) > 0 {
+					sb.WriteString(fmt.Sprintf("  Members: %s\n", strings.Join(resolvedMembers, ", ")))
 				}
 			} else {
 				sb.WriteString(fmt.Sprintf("【组织:%s】(%s)\n  %s\n", o.Name, o.Type, o.Description))
-				if len(o.Members) > 0 {
-					sb.WriteString(fmt.Sprintf("  成员IDs: %s\n", strings.Join(o.Members, ", ")))
+				if len(resolvedMembers) > 0 {
+					sb.WriteString(fmt.Sprintf("  成员: %s\n", strings.Join(resolvedMembers, ", ")))
+				}
+			}
+			sb.WriteString("\n")
+		}
+	}
+
+	if len(settings.Scenes) > 0 && chapterOutline != "" {
+		for _, s := range settings.Scenes {
+			matched := (StripNameMarks(s.Name) != "" && strings.Contains(chapterOutline, StripNameMarks(s.Name))) ||
+				(s.ArcRef != "" && strings.Contains(chapterOutline, s.ArcRef)) ||
+				matchesTagList(chapterOutline, s.Tags)
+			if !matched {
+				continue
+			}
+			if en {
+				if s.Tier != "" {
+					sb.WriteString(fmt.Sprintf("[Scene / Domain: %s] (%s)\n", s.Name, s.Tier))
+				} else {
+					sb.WriteString(fmt.Sprintf("[Scene / Domain: %s]\n", s.Name))
+				}
+				if s.ArcRef != "" {
+					sb.WriteString(fmt.Sprintf("  Arc Ref: %s\n", s.ArcRef))
+				}
+				if s.Scale != "" {
+					sb.WriteString(fmt.Sprintf("  Layout: %s\n", s.Scale))
+				}
+				if s.Rules != "" {
+					sb.WriteString(fmt.Sprintf("  Rules & Exit: %s\n", s.Rules))
+				}
+				if s.Entities != "" {
+					sb.WriteString(fmt.Sprintf("  Entities: %s\n", s.Entities))
+				}
+				if s.Rewards != "" {
+					sb.WriteString(fmt.Sprintf("  Rewards: %s\n", s.Rewards))
+				}
+				if s.Notes != "" {
+					sb.WriteString(fmt.Sprintf("  Notes: %s\n", s.Notes))
+				}
+			} else {
+				if s.Tier != "" {
+					sb.WriteString(fmt.Sprintf("【副本/核心场景:%s】(%s)\n", s.Name, s.Tier))
+				} else {
+					sb.WriteString(fmt.Sprintf("【副本/核心场景:%s】\n", s.Name))
+				}
+				if s.ArcRef != "" {
+					sb.WriteString(fmt.Sprintf("  关联卷章: %s\n", s.ArcRef))
+				}
+				if s.Scale != "" {
+					sb.WriteString(fmt.Sprintf("  空间与结构: %s\n", s.Scale))
+				}
+				if s.Rules != "" {
+					sb.WriteString(fmt.Sprintf("  核心规则与出口: %s\n", s.Rules))
+				}
+				if s.Entities != "" {
+					sb.WriteString(fmt.Sprintf("  怪物与关键角色: %s\n", s.Entities))
+				}
+				if s.Rewards != "" {
+					sb.WriteString(fmt.Sprintf("  产出与资源: %s\n", s.Rewards))
+				}
+				if s.Notes != "" {
+					sb.WriteString(fmt.Sprintf("  备注与红线: %s\n", s.Notes))
 				}
 			}
 			sb.WriteString("\n")
@@ -286,6 +438,9 @@ func extractSnippet(state *Progress, chapterNum, position, maxRunes int) string 
 				return ""
 			}
 			paragraphs := strings.Split(content, "\n\n")
+			if len(paragraphs) <= 1 && strings.Contains(content, "\n") {
+				paragraphs = strings.Split(content, "\n")
+			}
 			idx := position - 1
 			if idx < 0 || idx >= len(paragraphs) {
 				return ""
@@ -327,6 +482,9 @@ func formatActiveForeshadowsForChapterLang(foreshadows []Foreshadow, chapterNum 
 	var overdue []Foreshadow
 
 	for _, fs := range foreshadows {
+		if chapterNum > 0 && fs.PlantChapter > chapterNum {
+			continue
+		}
 		if fs.Status == ForeshadowPlanted || fs.Status == ForeshadowProgressing {
 			active = append(active, fs)
 			if fs.TargetChapter > 0 && chapterNum >= fs.TargetChapter {
@@ -382,6 +540,14 @@ func formatActiveForeshadowsForChapterLang(foreshadows []Foreshadow, chapterNum 
 			if od.ID == fs.ID {
 				isOverdue = true
 				break
+			}
+		}
+
+		if chapterNum > 0 && fs.PlantChapter == chapterNum {
+			if en {
+				sb.WriteString("   → Scheduled plant chapter; weave this foreshadow in naturally.\n")
+			} else {
+				sb.WriteString("   → 本章为计划埋设点，须自然埋下此伏笔。\n")
 			}
 		}
 

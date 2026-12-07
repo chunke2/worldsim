@@ -41,6 +41,17 @@
 
   // 能力亮点（功能标签）
   const highlights = ['多标签页', '前进 / 后退', '书签收藏', '命令面板 Ctrl+K', '明暗主题'];
+
+  function openApp(address) {
+    if (address === 'novel') {
+      const url = window.location.port === '48092'
+        ? `${window.location.protocol}//${window.location.hostname}:48090/`
+        : 'http://127.0.0.1:48090/';
+      window.location.href = url;
+      return;
+    }
+    navigateTo(address);
+  }
 </script>
 
 <div class="page-enter max-w-5xl mx-auto p-6 md:p-10">
@@ -67,7 +78,7 @@
     {#each apps as a (a.address)}
       <button
         class="paper card card-body bg-gradient-to-br {a.accent} text-left hover:shadow-xl hover:-translate-y-1 transition-all duration-200 cursor-pointer group p-6"
-        on:click={() => navigateTo(a.address)}
+        on:click={() => openApp(a.address)}
       >
         <div class="flex items-center justify-between">
           <div class="text-4xl">{a.icon}</div>

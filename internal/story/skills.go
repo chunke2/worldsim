@@ -221,3 +221,68 @@ func FormatSkillsContent(skills []Skill) string {
 	}
 	return sb.String()
 }
+
+// FormatAgentSkillsSummary builds a compact skill index for the interactive chat
+// assistant, embedding full text only for project-local skills (capped at 6000 runes)
+// so large builtin writing manuals do not bloat every agent round-trip.
+func FormatAgentSkillsSummary(skills []Skill) string {
+	if len(skills) == 0 {
+		return ""
+	}
+
+	en := false
+	for _, s := range skills {
+		if s.Lang == i18n.LangEN {
+			en = true
+			break
+		}
+	}
+
+	var sb strings.Builder
+	if en {
+		sb.WriteString("Enabled skill index (full builtin writing skills are automatically injected during chapter generation/revision):\n")
+	} else {
+		sb.WriteString("当前已启用技能清单（完整写作技能会在生成/修订正文时自动注入，对话调度阶段仅保留索引与项目专属准则）：\n")
+	}
+	for _, s := range skills {
+		desc := strings.TrimSpace(s.Description)
+		if desc != "" {
+			sb.WriteString(fmt.Sprintf("- %s (%s): %s\n", s.Name, s.ID, desc))
+		} else {
+			sb.WriteString(fmt.Sprintf("- %s (%s)\n", s.Name, s.ID))
+		}
+	}
+
+	const maxProjectSkillRunes = 6000
+	remaining := maxProjectSkillRunes
+	var projectBlocks []string
+	for _, s := range skills {
+		if s.Source != "project" {
+			continue
+		}
+		body := strings.TrimSpace(s.Content)
+		if body == "" || remaining <= 0 {
+			continue
+		}
+		runes := []rune(body)
+		if len(runes) > remaining {
+			body = string(runes[:remaining])
+			remaining = 0
+		} else {
+			remaining -= len(runes)
+		}
+		projectBlocks = append(projectBlocks, fmt.Sprintf("### %s (%s)\n\n%s", s.Name, s.ID, body))
+	}
+
+	if len(projectBlocks) > 0 {
+		if en {
+			sb.WriteString("\nProject-specific skill rules:\n\n")
+		} else {
+			sb.WriteString("\n项目专属技能准则：\n\n")
+		}
+		sb.WriteString(strings.Join(projectBlocks, "\n\n"))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	return sb.String()
+}

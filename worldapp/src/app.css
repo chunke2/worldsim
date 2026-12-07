@@ -120,8 +120,8 @@ html, body {
 }
 .tab-item:hover { background: var(--fallback-bc, color-mix(in oklab, currentColor 8%, transparent)); }
 .tab-item.active {
-  background: var(--fallback-b1, white);
-  border-color: var(--fallback-bc, color-mix(in oklab, currentColor 15%, transparent));
+  background: var(--color-base-100);
+  border-color: color-mix(in oklab, var(--color-base-content) 15%, transparent);
   border-bottom-color: transparent;
   font-weight: 600;
 }
@@ -151,6 +151,10 @@ html, body {
 .paper {
   background: linear-gradient(180deg, oklch(99% 0.01 90), oklch(96% 0.012 90));
   border: 1px solid rgba(120, 95, 60, 0.18);
+}
+[data-theme="night"] .paper {
+  background: linear-gradient(180deg, oklch(24% 0.014 60), oklch(21% 0.012 60));
+  border-color: rgba(200, 175, 130, 0.16);
 }
 .scroll-rule {
   height: 3px;

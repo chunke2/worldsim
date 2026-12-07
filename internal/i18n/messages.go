@@ -820,6 +820,26 @@ var messageCatalog = map[string]map[string]string{
 		LangZH: "未找到组织: %s",
 		LangEN: "Organization not found: %s",
 	},
+	"agent.no_scenes": {
+		LangZH: "当前暂无副本/核心场景设定。",
+		LangEN: "No scenes/domains configured yet.",
+	},
+	"agent.scene_created": {
+		LangZH: "已创建副本/核心场景「%s」（ID: %s）。",
+		LangEN: "Created scene/domain \"%s\" (ID: %s).",
+	},
+	"agent.scene_updated": {
+		LangZH: "已更新副本/核心场景「%s」。",
+		LangEN: "Updated scene/domain \"%s\".",
+	},
+	"agent.scene_deleted": {
+		LangZH: "已删除副本/核心场景「%s」。",
+		LangEN: "Deleted scene/domain \"%s\".",
+	},
+	"agent.scene_not_found": {
+		LangZH: "未找到 ID 为 %s 的副本/核心场景。",
+		LangEN: "Scene/domain with ID %s not found.",
+	},
 	"agent.relation_created": {
 		LangZH: "关系创建成功 (ID: %s)",
 		LangEN: "Relation created (ID: %s)",

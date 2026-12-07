@@ -19,22 +19,34 @@ type APIConfig struct {
 	Models              []string            `json:"models,omitempty"`     // compatibility service model catalog for UI selection
 	MaxTokens           int                 `json:"max_tokens,omitempty"` // 0 = 模型默认；Agent 调用建议 ≥ 8192
 	HTTPTimeoutSeconds  int                 `json:"http_timeout_seconds"`
+	AgentMaxSteps       int                 `json:"agent_max_steps,omitempty"` // 对话助理单轮最大工具调用步数（0 = 默认 120）
 	ContextBudgetTokens int                 `json:"context_budget_tokens"` // 全书优化上下文预算，默认 900000
 	ProxyURL            string              `json:"proxy_url,omitempty"`   // 可选：HTTP CONNECT 代理。容器内经宿主直连中转站时填 http://host.docker.internal:<port>；空=直连
 	ModelTiers          map[string]string   `json:"model_tiers,omitempty"` // 模型分层：fast/normal/premium → 模型名（缺省用 Model）
 	// ExtraBody 原样并入每次 chat/completions 请求体的顶层字段，例如 {"enable_thinking": false}。
 	// 用途：推理模型会把 max_tokens 大量消耗在思考通道上，长 JSON 输出（素材规划/大纲/章节等）
 	// 常见 finish_reason=length 且正文为空；关掉思考通道可显著提速并避免空正文。
-	ExtraBody map[string]any `json:"extra_body,omitempty"`
+	Temperature      *float64       `json:"temperature,omitempty"`
+	FrequencyPenalty *float64       `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float64       `json:"presence_penalty,omitempty"`
+	ExtraBody        map[string]any `json:"extra_body,omitempty"`
 	// Novel overrides affect prose generation only, never character decisions.
 	Novel *GenerationConfig `json:"novel,omitempty"`
 }
 
 type GenerationConfig struct {
-	Model              string         `json:"model,omitempty"`
-	MaxTokens          int            `json:"max_tokens,omitempty"`
-	HTTPTimeoutSeconds int            `json:"http_timeout_seconds,omitempty"`
-	ExtraBody          map[string]any `json:"extra_body,omitempty"`
+	BaseURL             string         `json:"base_url,omitempty"`
+	APIKey              string         `json:"api_key,omitempty"`
+	URLStrict           *bool          `json:"url_strict,omitempty"`
+	ProxyURL            *string        `json:"proxy_url,omitempty"`
+	ContextBudgetTokens int            `json:"context_budget_tokens,omitempty"`
+	Model               string         `json:"model,omitempty"`
+	MaxTokens           int            `json:"max_tokens,omitempty"`
+	HTTPTimeoutSeconds  int            `json:"http_timeout_seconds,omitempty"`
+	Temperature         *float64       `json:"temperature,omitempty"`
+	FrequencyPenalty    *float64       `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float64       `json:"presence_penalty,omitempty"`
+	ExtraBody           map[string]any `json:"extra_body,omitempty"`
 }
 
 func SaveAPIConfig(c *APIConfig, path string) error {
@@ -87,8 +99,8 @@ func MergeAPIConfig(base *APIConfig, patch []byte) (*APIConfig, error) {
 		}
 		seenModels[model] = true
 	}
-	if out.Novel != nil && (out.Novel.MaxTokens < 0 || out.Novel.HTTPTimeoutSeconds < 0) {
-		return nil, fmt.Errorf("小说生成 token 和超时不能为负数")
+	if out.Novel != nil && (out.Novel.MaxTokens < 0 || out.Novel.HTTPTimeoutSeconds < 0 || out.Novel.ContextBudgetTokens < 0) {
+		return nil, fmt.Errorf("小说生成 token、上下文预算和超时不能为负数")
 	}
 	if err := out.MigrateProviders(); err != nil {
 		return nil, err
@@ -103,6 +115,30 @@ func (c *APIConfig) NovelConfig() *APIConfig {
 	out, _ := MergeAPIConfig(c, []byte(`{}`))
 	out.Model = c.TierModel("premium")
 	if c.Novel != nil {
+		if nextBaseURL := strings.TrimSpace(c.Novel.BaseURL); nextBaseURL != "" {
+			if nextBaseURL != strings.TrimSpace(c.BaseURL) {
+				out.BaseURL = nextBaseURL
+				// Never reuse the primary provider's API key or ExtraBody on a different endpoint.
+				out.APIKey = c.Novel.APIKey
+				out.ExtraBody = nil
+			} else {
+				out.BaseURL = nextBaseURL
+				if c.Novel.APIKey != "" {
+					out.APIKey = c.Novel.APIKey
+				}
+			}
+		} else if c.Novel.APIKey != "" {
+			out.APIKey = c.Novel.APIKey
+		}
+		if c.Novel.URLStrict != nil {
+			out.URLStrict = *c.Novel.URLStrict
+		}
+		if c.Novel.ProxyURL != nil {
+			out.ProxyURL = *c.Novel.ProxyURL
+		}
+		if c.Novel.ContextBudgetTokens > 0 {
+			out.ContextBudgetTokens = c.Novel.ContextBudgetTokens
+		}
 		if c.Novel.Model != "" {
 			out.Model = c.Novel.Model
 		}
@@ -112,8 +148,24 @@ func (c *APIConfig) NovelConfig() *APIConfig {
 		if c.Novel.HTTPTimeoutSeconds > 0 {
 			out.HTTPTimeoutSeconds = c.Novel.HTTPTimeoutSeconds
 		}
+		if c.Novel.Temperature != nil {
+			v := *c.Novel.Temperature
+			out.Temperature = &v
+		}
+		if c.Novel.FrequencyPenalty != nil {
+			v := *c.Novel.FrequencyPenalty
+			out.FrequencyPenalty = &v
+		}
+		if c.Novel.PresencePenalty != nil {
+			v := *c.Novel.PresencePenalty
+			out.PresencePenalty = &v
+		}
 		if c.Novel.ExtraBody != nil {
-			out.ExtraBody = c.Novel.ExtraBody
+			extraCopy := make(map[string]any, len(c.Novel.ExtraBody))
+			for k, v := range c.Novel.ExtraBody {
+				extraCopy[k] = v
+			}
+			out.ExtraBody = extraCopy
 		}
 	}
 	if out.MaxTokens == 0 {

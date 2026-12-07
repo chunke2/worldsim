@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
-  import { progress, taskRunning, streamingContent, streamingChapterIdx, selectedChapter, autoConfirm, addToast, confirmModal, projectLanguage } from '../lib/stores.js';
+  import { progress, taskRunning, streamingContent, streamingChapterIdx, selectedChapter, autoConfirm, addToast, confirmModal } from '../lib/stores.js';
   import { navigate } from '../lib/router.js';
   import { t } from '../lib/i18n/index.js';
   import { countProseUnits } from '../lib/proseUnits.js';
@@ -128,48 +128,6 @@
     editingBlockId = null;
     revisingBlockId = null;
     insertAfterId = null;
-  }
-
-  // —— 整章全文编辑模式（复用 POST /api/chapter/edit，operation=replace_text）——
-  let fullEdit = false;          // 整章编辑模式开关
-  let fullEditSnapshot = '';     // 进入整章编辑前的正文快照
-  let fullEditSaving = false;
-
-  function startFullEdit() {
-    if (!ch || $taskRunning) return;
-    fullEdit = true;
-    fullEditSnapshot = chapterContent;
-    cancelBlockOps();
-    showRevise = false;
-    hideQuotePopover();
-  }
-
-  function cancelFullEdit() {
-    fullEdit = false;
-    chapterContent = fullEditSnapshot;
-  }
-
-  async function saveFullEdit() {
-    if (!ch || fullEditSaving) return;
-    const newText = chapterContent;
-    if (newText === fullEditSnapshot) { fullEdit = false; return; }
-    fullEditSaving = true;
-    try {
-      const res = await api('POST', '/api/chapter/edit', {
-        num: ch.num,
-        operation: 'replace_text',
-        old_text: fullEditSnapshot,
-        new_text: newText,
-      });
-      const updated = res.chapter || res;
-      applyChapter(ch.num, updated);
-      fullEdit = false;
-      addToast($t('writing.fullEdit.saved', { num: ch.num }), 'success');
-    } catch (e) {
-      addToast(e.message, 'error');
-    } finally {
-      fullEditSaving = false;
-    }
   }
 
   async function saveBlockEdit() {
@@ -416,7 +374,7 @@
     const written = chapters.filter(c => c.content_rev);
     if (written.length === 0) { addToast($t('writing.toasts.exportEmpty'), 'error'); return; }
     try {
-      const r = await fetch('/api/novel/export/txt');
+      const r = await fetch('/api/export/txt');
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -442,43 +400,6 @@
       },
     });
   }
-
-  // —— 联网搜索素材（POST /api/search）——
-  let searchQuery = '';
-  let searchResults = [];
-  let searchLoading = false;
-  let searchError = '';
-  let searchSearched = false;
-
-  async function doSearch() {
-    const q = searchQuery.trim();
-    if (!q || searchLoading) return;
-    searchLoading = true;
-    searchError = '';
-    searchSearched = true;
-    try {
-      const res = await api('POST', '/api/search', {
-        query: q,
-        max: 5,
-        language: $projectLanguage === 'en' ? 'en-US' : 'zh-CN',
-      });
-      searchResults = res.results || [];
-    } catch (e) {
-      searchError = e.message;
-      searchResults = [];
-    } finally {
-      searchLoading = false;
-    }
-  }
-
-  async function copySearchResult(r) {
-    const text = `${r.title}\n${r.url}\n\n${r.content || ''}`.trim();
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      addToast($t('writing.search.copied'), 'success');
-    } catch (e) { addToast($t('writing.search.copyFailed'), 'error'); }
-  }
 </script>
 
 {#if !inWriting}
@@ -486,7 +407,7 @@
     <div class="text-5xl mb-4">✍️</div>
     <p class="text-base mb-1">{$t('writing.notReady.title')}</p>
     <p class="text-sm text-base-content/35 mb-6">{$t('writing.notReady.hint')}</p>
-    <button class="btn btn-primary btn-sm" on:click={() => navigate('outline')}>{$t('writing.notReady.goto')}</button>
+    <button class="btn btn-primary btn-sm" on:click={() => window.location.hash = '#outline'}>{$t('writing.notReady.goto')}</button>
   </div>
 {:else}
   <div class="space-y-3">
@@ -587,7 +508,7 @@
                 <span class="badge badge-warning badge-outline">{$t('writing.fs.nearTarget', { n: fsNearTarget.length })}</span>
               {/if}
             </div>
-            <button class="btn btn-ghost btn-xs whitespace-nowrap" on:click={() => navigate('foreshadows')}>{$t('writing.fs.goto')}</button>
+            <button class="btn btn-ghost btn-xs whitespace-nowrap" on:click={() => window.location.hash = '#foreshadows'}>{$t('writing.fs.goto')}</button>
           </div>
           {#if fsOverdue.length > 0}
             <p class="text-xs text-warning">{$t('writing.fs.overdueDetail', { names: fsOverdue.map(f => `#${f.id} ${f.name}`).join(', ') })}</p>
@@ -600,59 +521,10 @@
       <div class="card bg-base-200 shadow-sm">
         <div class="card-body p-4 flex items-center justify-between gap-2">
           <p class="text-sm text-base-content/50">{$t('writing.fs.none')}</p>
-          <button class="btn btn-ghost btn-xs whitespace-nowrap" on:click={() => navigate('foreshadows')}>{$t('writing.fs.setup')}</button>
+          <button class="btn btn-ghost btn-xs whitespace-nowrap" on:click={() => window.location.hash = '#foreshadows'}>{$t('writing.fs.setup')}</button>
         </div>
       </div>
     {/if}
-
-    <!-- 联网搜索素材 -->
-    <details class="card bg-base-200 shadow-sm" open>
-      <summary class="cursor-pointer select-none px-4 py-3 flex items-center gap-2">
-        <span class="font-medium text-sm grow">{$t('writing.search.title')}</span>
-        <span class="text-xs text-base-content/40">{$t('writing.search.hint')}</span>
-      </summary>
-      <div class="card-body p-4 gap-3 pt-0">
-        <div class="flex gap-2">
-          <input
-            class="input input-sm w-full"
-            type="text"
-            bind:value={searchQuery}
-            placeholder={$t('writing.search.placeholder')}
-            on:keydown={(e) => { if (e.key === 'Enter') doSearch(); }}
-          />
-          <button class="btn btn-primary btn-sm whitespace-nowrap" on:click={doSearch} disabled={searchLoading || !searchQuery.trim()}>
-            {#if searchLoading}<span class="loading loading-spinner loading-xs"></span>{/if}
-            {$t('writing.search.run')}
-          </button>
-        </div>
-        {#if searchError}
-          <p class="text-sm text-error">{searchError}</p>
-        {:else if searchSearched && searchResults.length === 0}
-          <p class="text-sm text-base-content/50">{$t('writing.search.noResults')}</p>
-        {:else if !searchSearched}
-          <p class="text-sm text-base-content/40">{$t('writing.search.empty')}</p>
-        {/if}
-        {#if searchResults.length > 0}
-          <ul class="space-y-2">
-            {#each searchResults as r (r.url)}
-              <li class="bg-base-300 rounded p-3 space-y-1.5">
-                <div class="flex items-start justify-between gap-2">
-                  <a class="link link-primary text-sm font-medium line-clamp-2" href={r.url} target="_blank" rel="noopener noreferrer">{r.title || r.url}</a>
-                  <button class="btn btn-ghost btn-xs shrink-0" on:click={() => copySearchResult(r)} title={$t('writing.search.copy')}>📋 {$t('writing.search.copy')}</button>
-                </div>
-                {#if r.content}
-                  <p class="text-xs text-base-content/70 line-clamp-3 whitespace-pre-wrap">{r.content}</p>
-                {/if}
-                <div class="text-[11px] text-base-content/40 flex items-center gap-2">
-                  {#if r.engine}<span>{$t('writing.search.engine', { engine: r.engine })}</span>{/if}
-                  <a class="link link-hover link-secondary" href={r.url} target="_blank" rel="noopener noreferrer">{$t('writing.search.open')}</a>
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    </details>
 
     {#if bookComplete}
       <details class="bg-base-200 rounded-lg">
@@ -677,6 +549,11 @@
                 <span class="w-2 h-2 rounded-full shrink-0 {statusMeta[c.status]?.dot || ''}"></span>
                 <span class="text-base-content/50 w-6 shrink-0 text-right">{c.num}</span>
                 <span class="flex-1 text-left truncate text-sm">{c.title}</span>
+                {#if c.fact_check_status === 'passed'}
+                  <span class="text-success text-xs shrink-0" title="事实核查通过">✓</span>
+                {:else if c.fact_check_status === 'failed'}
+                  <span class="text-error text-xs shrink-0" title="事实核查未通过">⚠</span>
+                {/if}
                 {#if i === currentIdx && c.status !== 'accepted'}
                   <span class="badge badge-primary badge-xs shrink-0">{$t('writing.tag.current')}</span>
                 {/if}
@@ -693,6 +570,11 @@
             <div class="card-body p-4 gap-2">
               <div class="flex items-center gap-2 flex-wrap">
                 <h2 class="card-title text-base flex-1 min-w-0">{$t('writing.chapter.title', { num: ch.num, title: ch.title })}</h2>
+                {#if ch.fact_check_status === 'passed'}
+                  <span class="badge badge-sm badge-success badge-outline" title={ch.fact_check_basis || '事实核查通过'}>✓ 核查通过</span>
+                {:else if ch.fact_check_status === 'failed'}
+                  <span class="badge badge-sm badge-error" title={ch.fact_check_issues || '事实核查未通过'}>⚠ 核查未通过</span>
+                {/if}
                 <span class="badge badge-sm {statusMeta[ch.status]?.cls || 'badge-ghost'}">{statusMeta[ch.status]?.label || ch.status}</span>
                 {#if showTaskTokens}
                   <TaskTokenBadge className="text-xs text-base-content/40 font-mono" />
@@ -715,26 +597,29 @@
                 </details>
               {/if}
 
-              {#if fullEdit}
-                <div class="flex items-center justify-between gap-2">
-                  <div class="text-xs text-warning/80 flex items-center gap-1.5">
-                    <span class="loading loading-dots loading-xs"></span>
-                    {$t('writing.fullEdit.hint')}
+              {#if ch.fact_check_status}
+                <details class="rounded border {ch.fact_check_status === 'passed' ? 'bg-success/10 border-success/30' : 'bg-error/10 border-error/30'}">
+                  <summary class="p-2 text-xs cursor-pointer select-none flex items-center justify-between gap-2">
+                    <span class="font-medium {ch.fact_check_status === 'passed' ? 'text-success' : 'text-error'}">
+                      🛡️ 事实核查：{ch.fact_check_status === 'passed' ? '已通过 ✓' : '未通过 ⚠'}
+                    </span>
+                    <span class="text-base-content/50 truncate">{ch.fact_check_basis || ''}</span>
+                  </summary>
+                  <div class="px-2 pb-2 text-xs space-y-1 text-base-content/80">
+                    {#if ch.fact_check_basis}
+                      <div><span class="font-medium">核查依据：</span>{ch.fact_check_basis}</div>
+                    {/if}
+                    {#if ch.fact_check_issues}
+                      <div class="text-error whitespace-pre-wrap"><span class="font-medium">发现问题：</span>{ch.fact_check_issues}</div>
+                    {/if}
+                    <div class="pt-0.5">
+                      <button class="link link-primary text-xs" on:click={() => navigate('settings')}>前往「设定」管理核心规则与禁令 →</button>
+                    </div>
                   </div>
-                  <span class="text-xs text-base-content/40">{$t('writing.chapter.words', { n: chapterContent.length.toLocaleString() })}</span>
-                </div>
-                <textarea
-                  class="textarea w-full bg-base-300 text-[15px] leading-loose font-serif"
-                  style="min-height: 420px;"
-                  bind:value={chapterContent}
-                  disabled={fullEditSaving || $taskRunning}
-                  placeholder={$t('writing.fullEdit.placeholder')}
-                ></textarea>
-                <div class="flex gap-2 justify-end mt-1">
-                  <button class="btn btn-ghost btn-sm" on:click={cancelFullEdit} disabled={fullEditSaving}>{$t('common.cancel')}</button>
-                  <button class="btn btn-primary btn-sm" on:click={saveFullEdit} disabled={fullEditSaving || $taskRunning || !chapterContent.trim()}>💾 {$t('writing.fullEdit.save')}</button>
-                </div>
-              {:else if displayContent}
+                </details>
+              {/if}
+
+              {#if displayContent}
                 {#if isStreamingThis}
                   <div class="text-xs text-warning/80 flex items-center gap-1.5">
                     <span class="loading loading-dots loading-xs"></span>
@@ -825,12 +710,11 @@
                   <button class="btn btn-success btn-sm" on:click={doConfirm} disabled={$taskRunning}>{$t('writing.btn.confirm')}</button>
                 {/if}
                 {#if hasContent && ch.status !== 'writing'}
-                  <button class="btn btn-ghost btn-sm" on:click={startFullEdit} disabled={$taskRunning} title={$t('writing.btn.fullEdit.tip')}>{$t('writing.btn.fullEdit')}</button>
                   <button class="btn btn-ghost btn-sm" on:click={() => showRevise = !showRevise} disabled={$taskRunning}>{$t('writing.btn.revise')}</button>
                   {#if hasPolishSkills}
                     <button class="btn btn-ghost btn-sm" on:click={doPolish} disabled={$taskRunning} title={$t('writing.btn.polish.tip')}>{$t('writing.btn.polish')}</button>
                   {/if}
-                  <button class="btn btn-ghost btn-sm" on:click={copyContent} title={$t('common.copy')}>{$t('writing.btn.copy')}</button>
+                  <button class="btn btn-ghost btn-sm" on:click={copyContent}>{$t('writing.btn.copy')}</button>
                 {/if}
                 <div class="flex-1"></div>
                 <div class="join">

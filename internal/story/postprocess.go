@@ -181,14 +181,23 @@ func buildAllSettingsText(cfg *config.Config, settings *ProjectSettings, state *
 				sb.WriteString(fmt.Sprintf("（%s）", c.Age))
 			}
 			sb.WriteString("\n")
+			if c.Appearance != "" {
+				sb.WriteString(fmt.Sprintf("  外貌：%s\n", c.Appearance))
+			}
 			if c.Personality != "" {
 				sb.WriteString(fmt.Sprintf("  性格：%s\n", c.Personality))
 			}
 			if c.Background != "" {
 				sb.WriteString(fmt.Sprintf("  背景：%s\n", c.Background))
 			}
+			if c.Motivation != "" {
+				sb.WriteString(fmt.Sprintf("  动机：%s\n", c.Motivation))
+			}
 			if c.Abilities != "" {
 				sb.WriteString(fmt.Sprintf("  能力：%s\n", c.Abilities))
+			}
+			if c.Notes != "" {
+				sb.WriteString(fmt.Sprintf("  备注：%s\n", c.Notes))
 			}
 		}
 	}
@@ -201,9 +210,57 @@ func buildAllSettingsText(cfg *config.Config, settings *ProjectSettings, state *
 	}
 
 	if settings != nil && len(settings.Organizations) > 0 {
+		charNames := buildCharNameByID(settings)
 		sb.WriteString("\n【组织】\n")
 		for _, o := range settings.Organizations {
 			sb.WriteString(fmt.Sprintf("· %s（%s）：%s\n", o.Name, o.Type, o.Description))
+			if len(o.Members) > 0 {
+				var resolved []string
+				for _, m := range o.Members {
+					if name := charNames[m]; name != "" {
+						resolved = append(resolved, name)
+					} else {
+						resolved = append(resolved, m)
+					}
+				}
+				sb.WriteString(fmt.Sprintf("  成员：%s\n", strings.Join(resolved, ", ")))
+			}
+		}
+	}
+
+	if settings != nil && len(settings.Scenes) > 0 {
+		sb.WriteString("\n【副本 / 核心场景】\n")
+		for _, s := range settings.Scenes {
+			if s.Tier != "" {
+				sb.WriteString(fmt.Sprintf("· %s（%s）\n", s.Name, s.Tier))
+			} else {
+				sb.WriteString(fmt.Sprintf("· %s\n", s.Name))
+			}
+			if s.Scale != "" {
+				sb.WriteString(fmt.Sprintf("  结构：%s\n", s.Scale))
+			}
+			if s.Rules != "" {
+				sb.WriteString(fmt.Sprintf("  规则：%s\n", s.Rules))
+			}
+			if s.Entities != "" {
+				sb.WriteString(fmt.Sprintf("  实体：%s\n", s.Entities))
+			}
+		}
+	}
+
+	if settings != nil && len(settings.Relations) > 0 {
+		charNames := buildCharNameByID(settings)
+		sb.WriteString("\n【人物关系】\n")
+		for _, r := range settings.Relations {
+			srcName := charNames[r.SourceID]
+			if srcName == "" {
+				srcName = r.SourceID
+			}
+			tgtName := charNames[r.TargetID]
+			if tgtName == "" {
+				tgtName = r.TargetID
+			}
+			sb.WriteString(fmt.Sprintf("· %s → %s：%s\n", srcName, tgtName, r.Label))
 		}
 	}
 
@@ -212,6 +269,15 @@ func buildAllSettingsText(cfg *config.Config, settings *ProjectSettings, state *
 		for _, fs := range state.Foreshadows {
 			sb.WriteString(fmt.Sprintf("· %s [埋设第%d章→预计第%d章回收] 状态:%s — %s\n",
 				fs.Name, fs.PlantChapter, fs.TargetChapter, fs.Status, fs.Description))
+		}
+	}
+
+	if state != nil && state.ProjectDir != "" {
+		if codexBlock := BuildCodexContext(state.ProjectDir, "", 12000); codexBlock != "" {
+			sb.WriteString("\n" + codexBlock + "\n")
+		}
+		if docsBlock := BuildPinnedDocsContext(state.ProjectDir, 12000); docsBlock != "" {
+			sb.WriteString("\n【权威参考文档】\n" + docsBlock + "\n")
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"worldsim/internal/config"
 	"worldsim/internal/i18n"
@@ -182,6 +183,7 @@ func assignArcRanges(counts []int, startCh, totalChapters int) [](struct{ Start,
 // accepted chapters exist (same protection as full outline regeneration);
 // pending chapters are dropped because they belong to the old structure.
 func GenerateArcSkeletonAction(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, settings *ProjectSettings, progressPath, cfgPath string, logger *sse.LogBroadcaster) error {
+	ctx = llm.WithSpan(ctx, "分卷骨架")
 	if err := llm.ValidateConfig(apiCfg); err != nil {
 		return err
 	}
@@ -201,6 +203,16 @@ func GenerateArcSkeletonAction(ctx context.Context, apiCfg *config.APIConfig, cf
 	}, cfg, settings)
 	userPrompt := config.RenderPrompt(cfg.Prompts.ArcSkeleton, data)
 	userPrompt = appendIfMissingPlaceholder(cfg.Prompts.ArcSkeleton, userPrompt, "{{.CharacterList}}", formatCharacterListForOutline(settings, cfg.Language))
+	projectDir := state.ProjectDir
+	if projectDir == "" && progressPath != "" {
+		projectDir = filepath.Dir(progressPath)
+	}
+	userPrompt = appendOutlineAuthoritativeContext(userPrompt, projectDir, settings, cfg.Language)
+	if projectDir != "" {
+		if skillsContent := FormatSkillsContent(GetEnabledSkills(LoadAllSkills(cfg, projectDir), cfg.SkillConfig)); skillsContent != "" {
+			userPrompt += "\n\n" + skillsContent
+		}
+	}
 	systemPrompt := i18n.SystemPromptFor(cfg.Language, "outline_editor_json")
 
 	rawResp := llm.CallAPIWithRetryLog(ctx, apiCfg, systemPrompt, userPrompt, logger)
@@ -253,6 +265,7 @@ func GenerateArcSkeletonAction(ctx context.Context, apiCfg *config.APIConfig, cf
 // GenerateArcOutlineAction generates chapter outlines for one arc. Pending
 // chapters inside the range are replaced; accepted ones are refused.
 func GenerateArcOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, settings *ProjectSettings, arcID int, requirements, progressPath string, skills []Skill, logger *sse.LogBroadcaster) error {
+	ctx = llm.WithSpan(ctx, "分卷章纲")
 	if err := llm.ValidateConfig(apiCfg); err != nil {
 		return err
 	}
@@ -269,36 +282,83 @@ func GenerateArcOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg
 
 	lang := cfg.Language
 	count := arc.EndCh - arc.StartCh + 1
-	baseData := map[string]string{
-		"Title":            preferUserValue(cfg.Story.Title, state.Title),
-		"StoryType":        cfg.Story.Type,
-		"CorePrompt":       state.CorePrompt,
-		"StorySynopsis":    preferUserValue(cfg.Story.StorySynopsis, state.StorySynopsis),
-		"WritingStyle":     cfg.Story.WritingStyle,
-		"WritingPOV":       cfg.Story.WritingPOV,
-		"PreviousContext":  buildPreviousArcContext(state, arc.StartCh, lang),
-		"ArcIndex":         fmt.Sprintf("%d", ai+1),
-		"ArcTitle":         arc.Title,
-		"ArcGoal":          arc.Goal,
-		"FutureArcs":       buildFutureArcsBlock(state, ai, lang),
-		"UserRequirements": strings.TrimSpace(requirements),
-		"NewChapterCount":  fmt.Sprintf("%d", count),
-		"StartNum":         fmt.Sprintf("%d", arc.StartCh),
-		"EndNum":           fmt.Sprintf("%d", arc.EndCh),
-	}
-	if baseData["UserRequirements"] == "" {
-		if i18n.NormalizeLanguage(lang) == i18n.LangEN {
-			baseData["UserRequirements"] = "(none)"
-		} else {
-			baseData["UserRequirements"] = "（无）"
+	const maxBatch = 25
+
+	var allChapters []OutlineChapter
+	for offset := 0; offset < count; offset += maxBatch {
+		if ctx.Err() != nil {
+			return fmt.Errorf("任务已取消")
 		}
+		batchSize := count - offset
+		if batchSize > maxBatch {
+			batchSize = maxBatch
+		}
+		batchStart := arc.StartCh + offset
+		batchEnd := batchStart + batchSize - 1
+
+		prevCtx := buildPreviousArcContext(state, arc.StartCh, lang)
+		if len(allChapters) > 0 {
+			tailStart := len(allChapters) - 5
+			if tailStart < 0 {
+				tailStart = 0
+			}
+			var tailLines []string
+			for k := tailStart; k < len(allChapters); k++ {
+				tailLines = append(tailLines, strings.TrimRight(formatChapterLine(arc.StartCh+k, allChapters[k].Title, allChapters[k].Outline, lang), "\n"))
+			}
+			prevCtx += "\n\n【本卷已生成的前序章节】\n" + strings.Join(tailLines, "\n")
+		}
+
+		reqText := strings.TrimSpace(requirements)
+		if count > maxBatch {
+			batchNote := fmt.Sprintf("（本卷共 %d 章，当前分段生成第 %d-%d 章，请确保与前后剧情衔接自然）", count, batchStart, batchEnd)
+			if reqText == "" {
+				reqText = batchNote
+			} else {
+				reqText += "\n" + batchNote
+			}
+		}
+		if reqText == "" {
+			if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+				reqText = "(none)"
+			} else {
+				reqText = "（无）"
+			}
+		}
+
+		baseData := map[string]string{
+			"Title":            preferUserValue(cfg.Story.Title, state.Title),
+			"StoryType":        cfg.Story.Type,
+			"CorePrompt":       state.CorePrompt,
+			"StorySynopsis":    preferUserValue(cfg.Story.StorySynopsis, state.StorySynopsis),
+			"WritingStyle":     cfg.Story.WritingStyle,
+			"WritingPOV":       cfg.Story.WritingPOV,
+			"PreviousContext":  prevCtx,
+			"ArcIndex":         fmt.Sprintf("%d", ai+1),
+			"ArcTitle":         arc.Title,
+			"ArcGoal":          arc.Goal,
+			"FutureArcs":       buildFutureArcsBlock(state, ai, lang),
+			"UserRequirements": reqText,
+			"NewChapterCount":  fmt.Sprintf("%d", batchSize),
+			"StartNum":         fmt.Sprintf("%d", batchStart),
+			"EndNum":           fmt.Sprintf("%d", batchEnd),
+		}
+
+		if count > maxBatch && logger != nil {
+			logger.Info(fmt.Sprintf("正在分段生成第 %d 卷章纲（第 %d-%d 章）...", ai+1, batchStart, batchEnd))
+		}
+		projectDir := state.ProjectDir
+		if projectDir == "" && progressPath != "" {
+			projectDir = filepath.Dir(progressPath)
+		}
+		batchChapters, err := generateOutlineChaptersOnly(ctx, apiCfg, cfg, settings, projectDir, cfg.Prompts.ArcChapterOutline, baseData, skills, logger)
+		if err != nil {
+			return fmt.Errorf("生成第 %d 卷章纲失败: %w", ai+1, err)
+		}
+		allChapters = append(allChapters, batchChapters...)
 	}
 
-	chapters, err := generateOutlineChaptersOnly(ctx, apiCfg, cfg, settings, cfg.Prompts.ArcChapterOutline, baseData, skills, logger)
-	if err != nil {
-		return fmt.Errorf("生成第 %d 卷章纲失败: %w", ai+1, err)
-	}
-	if len(chapters) == 0 {
+	if len(allChapters) == 0 {
 		return fmt.Errorf("AI 未返回任何章节")
 	}
 
@@ -310,7 +370,7 @@ func GenerateArcOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg
 			kept = append(kept, ch)
 		}
 	}
-	for i, oc := range chapters {
+	for i, oc := range allChapters {
 		num := arc.StartCh + i
 		if num > arc.EndCh {
 			break
@@ -329,7 +389,7 @@ func GenerateArcOutlineAction(ctx context.Context, apiCfg *config.APIConfig, cfg
 		return fmt.Errorf("保存进度失败: %w", err)
 	}
 	runOutlinePostProcessChecks(ctx, apiCfg, cfg, state, settings, progressPath, logger)
-	logger.SuccessKey("log.arc_outline_done", ai+1, len(chapters))
+	logger.SuccessKey("log.arc_outline_done", ai+1, len(allChapters))
 	return nil
 }
 

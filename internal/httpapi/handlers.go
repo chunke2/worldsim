@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"worldsim/internal/agent"
+	"worldsim/internal/attach"
 	"worldsim/internal/config"
 	"worldsim/internal/fsutil"
 	"worldsim/internal/i18n"
@@ -415,6 +417,9 @@ func (h *Handlers) PostAPITest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	testCfg := *merged
+	if strings.TrimSpace(r.URL.Query().Get("target")) == "novel" {
+		testCfg = *merged.NovelConfig()
+	}
 	if err := llm.ValidateConfig(&testCfg); err != nil {
 		h.writeErrorReq(w, r, http.StatusBadRequest, "invalid_json", err.Error())
 		return
@@ -786,6 +791,64 @@ func (h *Handlers) DeleteProgress(w http.ResponseWriter, r *http.Request) {
 
 	h.state = &story.Progress{Phase: "outline"}
 	h.writeJSON(w, http.StatusOK, story.ProgressView(h.state))
+}
+
+func (h *Handlers) PostOutlineParseFile(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	if h.rejectIfTaskRunning(w, r) {
+		return
+	}
+	if err := r.ParseMultipartForm(attach.MaxBytes); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解析上传文件失败"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少上传文件"})
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, attach.MaxBytes+1))
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取文件失败"})
+		return
+	}
+	if len(data) > attach.MaxBytes {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "文件超过 8MB 限制"})
+		return
+	}
+	text, ok := attach.ExtractText(header.Filename, data)
+	if !ok {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的文件格式或文件内容为空（支持 txt/md/json/csv/yaml/docx 等）"})
+		return
+	}
+	mode := r.FormValue("mode")
+	if mode != "append" {
+		mode = "replace"
+	}
+	if mode == "replace" {
+		for _, ch := range h.state.Chapters {
+			if ch.Status == story.StatusAccepted {
+				h.writeJSON(w, http.StatusConflict, map[string]string{"error": "已有已确认章节，不能直接覆盖大纲；请选择「追加到末尾」"})
+				return
+			}
+		}
+	}
+
+	res, err := story.ParseOutlineFileAction(r.Context(), h.apiCfg, h.cfg, h.state, h.progressPath, text, mode)
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"parsed_arcs":     res.ParsedArcs,
+		"parsed_chapters": res.ParsedChapters,
+		"parsed_count":    res.ParsedChapters,
+		"progress":        story.ProgressView(h.state),
+	})
 }
 
 func (h *Handlers) PostOutlineGenerate(w http.ResponseWriter, r *http.Request) {
@@ -2329,6 +2392,92 @@ func (h *Handlers) DeleteOrganization(w http.ResponseWriter, r *http.Request) {
 	h.writeErrorReq(w, r, http.StatusNotFound, "organization_not_found")
 }
 
+func (h *Handlers) PostScene(w http.ResponseWriter, r *http.Request) {
+	if h.rejectIfTaskRunning(w, r) {
+		return
+	}
+	var s story.Scene
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		h.writeErrorReq(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	s.Name = strings.TrimSpace(s.Name)
+	if s.Name == "" {
+		h.writeErrorReq(w, r, http.StatusBadRequest, "scene_name_empty")
+		return
+	}
+
+	s.ID = h.settings.NextSceneID()
+	h.settings.Scenes = append(h.settings.Scenes, s)
+
+	if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+		h.writeErrorReq(w, r, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+
+	h.writeJSON(w, http.StatusOK, s)
+}
+
+func (h *Handlers) PutScene(w http.ResponseWriter, r *http.Request) {
+	if h.rejectIfTaskRunning(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+
+	var req story.Scene
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeErrorReq(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	for i, s := range h.settings.Scenes {
+		if s.ID == id {
+			if name := strings.TrimSpace(req.Name); name != "" {
+				h.settings.Scenes[i].Name = name
+			}
+			h.settings.Scenes[i].Tier = req.Tier
+			h.settings.Scenes[i].ArcRef = req.ArcRef
+			h.settings.Scenes[i].Scale = req.Scale
+			h.settings.Scenes[i].Rules = req.Rules
+			h.settings.Scenes[i].Entities = req.Entities
+			h.settings.Scenes[i].Rewards = req.Rewards
+			h.settings.Scenes[i].Tags = req.Tags
+			h.settings.Scenes[i].Notes = req.Notes
+
+			if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+				h.writeErrorReq(w, r, http.StatusInternalServerError, "save_failed", err.Error())
+				return
+			}
+
+			h.writeJSON(w, http.StatusOK, h.settings.Scenes[i])
+			return
+		}
+	}
+
+	h.writeErrorReq(w, r, http.StatusNotFound, "scene_not_found")
+}
+
+func (h *Handlers) DeleteScene(w http.ResponseWriter, r *http.Request) {
+	if h.rejectIfTaskRunning(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+
+	for i, s := range h.settings.Scenes {
+		if s.ID == id {
+			h.settings.Scenes = append(h.settings.Scenes[:i], h.settings.Scenes[i+1:]...)
+			if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+				h.writeErrorReq(w, r, http.StatusInternalServerError, "save_failed", err.Error())
+				return
+			}
+			h.writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+			return
+		}
+	}
+
+	h.writeErrorReq(w, r, http.StatusNotFound, "scene_not_found")
+}
+
 func (h *Handlers) PostRelation(w http.ResponseWriter, r *http.Request) {
 	if h.rejectIfTaskRunning(w, r) {
 		return
@@ -2416,6 +2565,151 @@ func (h *Handlers) DeleteRelation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.writeErrorReq(w, r, http.StatusNotFound, "relation_not_found")
+}
+
+func (h *Handlers) PostSettingsBatchDelete(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	var req struct {
+		Kind string   `json:"kind"` // characters | worldview | organizations | scenes | relations
+		IDs  []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) == 0 {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请选择要删除的条目"})
+		return
+	}
+	del := make(map[string]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		del[id] = true
+	}
+	switch req.Kind {
+	case "characters":
+		out := h.settings.Characters[:0]
+		for _, c := range h.settings.Characters {
+			if !del[c.ID] {
+				out = append(out, c)
+			}
+		}
+		h.settings.Characters = out
+	case "worldview":
+		out := h.settings.Worldview[:0]
+		for _, wv := range h.settings.Worldview {
+			if !del[wv.ID] {
+				out = append(out, wv)
+			}
+		}
+		h.settings.Worldview = out
+	case "organizations":
+		out := h.settings.Organizations[:0]
+		for _, o := range h.settings.Organizations {
+			if !del[o.ID] {
+				out = append(out, o)
+			}
+		}
+		h.settings.Organizations = out
+	case "scenes":
+		out := h.settings.Scenes[:0]
+		for _, s := range h.settings.Scenes {
+			if !del[s.ID] {
+				out = append(out, s)
+			}
+		}
+		h.settings.Scenes = out
+	case "relations":
+		out := h.settings.Relations[:0]
+		for _, rel := range h.settings.Relations {
+			if !del[rel.ID] {
+				out = append(out, rel)
+			}
+		}
+		h.settings.Relations = out
+	default:
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的批量删除类型"})
+		return
+	}
+	if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, h.settings)
+}
+
+func (h *Handlers) PostSettingsParseFile(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	if err := r.ParseMultipartForm(attach.MaxBytes * 4); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解析上传文件失败"})
+		return
+	}
+	files := r.MultipartForm.File["file"]
+	if len(files) == 0 {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请至少选择一个文件"})
+		return
+	}
+
+	var parts []string
+	for _, header := range files {
+		f, err := header.Open()
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(f, attach.MaxBytes+1))
+		f.Close()
+		if err != nil || len(data) > attach.MaxBytes {
+			continue
+		}
+		if text, ok := attach.ExtractText(header.Filename, data); ok {
+			parts = append(parts, fmt.Sprintf("【文件：%s】\n%s", header.Filename, text))
+		}
+	}
+	if len(parts) == 0 {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未能从上传文件中提取出有效文本（支持 txt/md/json/csv/yaml/docx）"})
+		return
+	}
+
+	scope := r.FormValue("scope")
+	if scope != "rules" {
+		scope = "all"
+	}
+
+	res, err := story.ParseSettingsFileAction(r.Context(), h.apiCfg, h.cfg, h.settings, strings.Join(parts, "\n\n"), scope)
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if res.UpdatedSynopsis {
+		_ = config.SaveConfig(h.cfgPath, h.cfg)
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"result":   res,
+		"settings": h.settings,
+		"config":   h.cfg,
+	})
+}
+
+func (h *Handlers) PostSettingsExtractRules(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	added, err := story.ExtractCoreRulesAction(r.Context(), h.apiCfg, h.cfg, h.settings, h.state)
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := story.SaveProjectSettings(h.settingsPath, h.settings); err != nil {
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"added":    added,
+		"settings": h.settings,
+	})
 }
 
 func (h *Handlers) PostSettingsAIGenerate(w http.ResponseWriter, r *http.Request) {
@@ -2895,6 +3189,40 @@ func (h *Handlers) DeleteChatSession(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+// PostChatExtractFile extracts plain text from an uploaded text or .docx file for chat attachments.
+func (h *Handlers) PostChatExtractFile(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(attach.MaxBytes); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解析上传文件失败"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 file 字段"})
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, attach.MaxBytes+1))
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取文件失败"})
+		return
+	}
+	if len(data) > attach.MaxBytes {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "文件超过 8MB 限制"})
+		return
+	}
+	text, ok := attach.ExtractText(header.Filename, data)
+	if !ok {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的文件格式或文件内容为空（支持 txt/md/json/csv/yaml/docx 等）"})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"name": header.Filename,
+		"text": text,
+		"size": len(data),
+	})
+}
+
 func (h *Handlers) PostChatMessage(w http.ResponseWriter, r *http.Request) {
 	if !h.tryStartTask() {
 		h.writeErrorReq(w, r, http.StatusConflict, "task_running_wait")
@@ -2999,7 +3327,11 @@ func (h *Handlers) PostChatMessage(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 
-		reply, newHistory, err := agent.RunAgentLoop(ctx, agentCtx, req.Content, history, 30)
+		maxSteps := h.apiCfg.AgentMaxSteps
+		if maxSteps <= 0 {
+			maxSteps = 120
+		}
+		reply, newHistory, err := agent.RunAgentLoop(ctx, agentCtx, req.Content, history, maxSteps)
 		if err != nil {
 			// 即使失败也保存已产生的对话步骤，避免上下文丢失
 			saveAgentSteps(session, newHistory[len(history):])
@@ -3157,6 +3489,75 @@ func (h *Handlers) PostArcOutline(w http.ResponseWriter, r *http.Request) {
 		h.broadcastProgress()
 	}()
 	h.writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
+}
+
+// PutArcMeta 更新指定卷的标题与卷纲。
+func (h *Handlers) PutArcMeta(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	var arcID int
+	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &arcID); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的卷 ID"})
+		return
+	}
+	var body struct {
+		Title string `json:"title"`
+		Goal  string `json:"goal"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
+		return
+	}
+	if err := story.UpdateArcMeta(h.state, h.progressPath, arcID, body.Title, body.Goal); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{"progress": story.ProgressView(h.state)})
+}
+
+// PostArcParseFile 上传分卷大纲文件并解析到指定卷。
+func (h *Handlers) PostArcParseFile(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureProject(w, r) {
+		return
+	}
+	if h.rejectIfTaskRunning(w, r) {
+		return
+	}
+	var arcID int
+	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &arcID); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的卷 ID"})
+		return
+	}
+	if err := r.ParseMultipartForm(attach.MaxBytes); err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解析上传文件失败"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少上传文件"})
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, attach.MaxBytes+1))
+	if err != nil || len(data) > attach.MaxBytes {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取文件失败或超过 8MB 限制"})
+		return
+	}
+	text, ok := attach.ExtractText(header.Filename, data)
+	if !ok {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的文件格式或内容为空"})
+		return
+	}
+	count, err := story.ParseArcFileAction(r.Context(), h.apiCfg, h.cfg, h.state, h.progressPath, arcID, text)
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"parsed_chapters": count,
+		"progress":        story.ProgressView(h.state),
+	})
 }
 
 // PostArcAppend 追加新卷并生成其章纲（异步）：超长篇/无限连载的增量续写入口。

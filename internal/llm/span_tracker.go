@@ -82,7 +82,7 @@ func newTokenTracker() *TokenTracker {
 func RecordSpan(ctx context.Context, model string, usage *tokenUsage, promptRunes, completionRunes int, err error) {
 	span := spanFrom(ctx)
 	if span == "" {
-		return // 未标注环节的调用不统计（零侵入）
+		span = "通用调用"
 	}
 	// 时间窗持久化：每次带 span 的调用都计入历史（成功计 token，失败计 failures）
 	var prompt, completion, cached int

@@ -168,10 +168,11 @@
         ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y); ctx.stroke();
         if (e.label) {
           const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
+          const edgeLbl = (!connected && e.label.length > 12) ? e.label.slice(0, 11) + '…' : e.label;
           ctx.fillStyle = connected ? '#cdd6ff' : '#9aa0b5';
           ctx.font = connected ? 'bold 13px sans-serif' : '12px sans-serif';
           ctx.textAlign = 'center';
-          ctx.fillText(e.label, mx, my - 5);
+          ctx.fillText(edgeLbl, mx, my - 5);
         }
       }
       ctx.globalAlpha = 1;

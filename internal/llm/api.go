@@ -19,12 +19,15 @@ import (
 )
 
 type ChatRequest struct {
-	Model         string         `json:"model"`
-	Messages      []Message      `json:"messages"`
-	Stream        bool           `json:"stream,omitempty"`
-	StreamOptions *streamOptions `json:"stream_options,omitempty"`
-	MaxTokens     int            `json:"max_tokens,omitempty"`
-	Tools         []Tool         `json:"tools,omitempty"` // 工具调用（function calling）
+	Model            string         `json:"model"`
+	Messages         []Message      `json:"messages"`
+	Stream           bool           `json:"stream,omitempty"`
+	StreamOptions    *streamOptions `json:"stream_options,omitempty"`
+	MaxTokens        int            `json:"max_tokens,omitempty"`
+	Temperature      *float64       `json:"temperature,omitempty"`
+	FrequencyPenalty *float64       `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float64       `json:"presence_penalty,omitempty"`
+	Tools            []Tool         `json:"tools,omitempty"` // 工具调用（function calling）
 }
 
 // llmSem 全局 LLM 并发闸门：所有 HTTP 调用（流式/同步）共用，
@@ -100,6 +103,7 @@ type CompletionResult struct {
 	Content          string
 	ReasoningContent string // 推理模型的思考过程（若有，正文之外另存，不混入正文）
 	FinishReason     string // e.g. "stop", "length"
+	ToolCalls        []ToolCall
 }
 
 func hasAPIVersionSegment(u string) bool {
@@ -300,19 +304,69 @@ func CallAPIMessages(ctx context.Context, apiCfg *config.APIConfig, messages []M
 	return syncResult.Content, syncErr
 }
 
+// normalizeMessagesForProvider merges adjacent plain user messages so strict
+// turn-alternating providers (such as Gemini) do not reject or return empty on retries.
+func normalizeMessagesForProvider(messages []Message) []Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	isPlainUser := func(m Message) bool {
+		return m.Role == "user" && m.ToolCallID == "" && len(m.ToolCalls) == 0
+	}
+	out := make([]Message, 0, len(messages))
+	for _, m := range messages {
+		if len(out) > 0 && isPlainUser(out[len(out)-1]) && isPlainUser(m) {
+			prev := out[len(out)-1].Content
+			switch {
+			case strings.TrimSpace(prev) == "":
+				out[len(out)-1].Content = m.Content
+			case strings.TrimSpace(m.Content) == "":
+				// Keep prev as-is when trailing retry turn is empty.
+			default:
+				out[len(out)-1].Content = prev + "\n\n" + m.Content
+			}
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func isSafetyFinishReason(finishReason string) bool {
+	return finishReason == "content_filter" ||
+		strings.EqualFold(finishReason, "safety") ||
+		strings.EqualFold(finishReason, "prohibited_content")
+}
+
 // CallAPIMessagesSync 同步 HTTP 调用（仅作流式失败时的回退）。
 func CallAPIMessagesSync(ctx context.Context, apiCfg *config.APIConfig, messages []Message) (res CompletionResult, err error) {
-	chatResp, err := chatOnceSync(ctx, apiCfg, messages, nil)
+	return CallAPIMessagesSyncWithTools(ctx, apiCfg, messages, nil)
+}
+
+// CallAPIMessagesSyncWithTools 同步 HTTP 调用，支持传入原生 function calling 工具列表并透出 ToolCalls。
+func CallAPIMessagesSyncWithTools(ctx context.Context, apiCfg *config.APIConfig, messages []Message, tools []Tool) (res CompletionResult, err error) {
+	chatResp, err := chatOnceSync(ctx, apiCfg, messages, tools)
 	if err != nil {
 		return CompletionResult{}, err
 	}
+	promptTok, compTok := 0, 0
+	if chatResp.Usage != nil {
+		promptTok = chatResp.Usage.PromptTokens
+		compTok = chatResp.Usage.CompletionTokens
+	}
 	if len(chatResp.Choices) > 0 {
-		content := chatResp.Choices[0].Message.Content
-		reasoning := chatResp.Choices[0].Message.ReasoningContent
+		msg := chatResp.Choices[0].Message
+		content := msg.Content
+		reasoning := msg.ReasoningContent
 		finish := chatResp.Choices[0].FinishReason
-		// 推理模型兜底：正文为空但思考内容存在时，用思考内容回退（避免空手）。
-		// 但 finish=length 说明预算是被思考吃光的，此时思考内容不是可用正文——
-		// 静默回退只会让上层拿到无 JSON 的垃圾并报出难懂的解析错误，直接给可操作提示。
+		if len(msg.ToolCalls) > 0 {
+			return CompletionResult{
+				Content:          content,
+				ReasoningContent: reasoning,
+				FinishReason:     finish,
+				ToolCalls:        msg.ToolCalls,
+			}, nil
+		}
 		if strings.TrimSpace(content) == "" && strings.TrimSpace(reasoning) != "" {
 			if finish == "length" {
 				return CompletionResult{}, fmt.Errorf("%s", reasoningBudgetHint())
@@ -321,7 +375,13 @@ func CallAPIMessagesSync(ctx context.Context, apiCfg *config.APIConfig, messages
 			reasoning = ""
 		}
 		if strings.TrimSpace(content) == "" {
-			return CompletionResult{}, fmt.Errorf("接口返回空正文（finish_reason=%s）：%s", finish, reasoningBudgetHint())
+			if isSafetyFinishReason(finish) {
+				return CompletionResult{}, fmt.Errorf("接口返回空正文：模型安全策略拦截（finish_reason=%s），请检查文本敏感内容或切换模型", finish)
+			}
+			if finish == "length" {
+				return CompletionResult{}, fmt.Errorf("%s", reasoningBudgetHint())
+			}
+			return CompletionResult{}, fmt.Errorf("接口返回空正文（finish_reason=%s, prompt_tokens=%d, completion_tokens=%d）", finish, promptTok, compTok)
 		}
 		return CompletionResult{Content: content, ReasoningContent: reasoning, FinishReason: finish}, nil
 	}
@@ -372,6 +432,7 @@ func chatOnceSync(ctx context.Context, apiCfg *config.APIConfig, messages []Mess
 		return ChatResponse{}, ctx.Err()
 	}
 	defer func() { <-llmSem }()
+	messages = normalizeMessagesForProvider(messages)
 	fullURL := normalizeURL(apiCfg)
 	tracker := TaskTokensFromContext(ctx)
 	ctx = WithStart(ctx) // 记录调用耗时（供 RecordSpan 写入日志）
@@ -383,10 +444,13 @@ func chatOnceSync(ctx context.Context, apiCfg *config.APIConfig, messages []Mess
 	}()
 
 	reqBody := ChatRequest{
-		Model:     apiCfg.Model,
-		Messages:  messages,
-		MaxTokens: apiCfg.MaxTokens,
-		Tools:     tools,
+		Model:            apiCfg.Model,
+		Messages:         messages,
+		MaxTokens:        apiCfg.MaxTokens,
+		Temperature:      apiCfg.Temperature,
+		FrequencyPenalty: apiCfg.FrequencyPenalty,
+		PresencePenalty:  apiCfg.PresencePenalty,
+		Tools:            tools,
 	}
 
 	bts, err := json.Marshal(reqBody)
@@ -508,7 +572,19 @@ func RetryWaitTime(retry int) int {
 type streamDelta struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
+				Index        int             `json:"index"`
+				ID           string          `json:"id"`
+				Type         string          `json:"type"`
+				ExtraContent json.RawMessage `json:"extra_content,omitempty"`
+				Function     struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -547,6 +623,11 @@ func llmHTTPClient(apiCfg *config.APIConfig, timeout time.Duration) *http.Client
 }
 
 func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messages []Message, onChunk func(string)) (res CompletionResult, err error) {
+	return CallAPIStreamMessagesWithTools(ctx, apiCfg, messages, nil, onChunk)
+}
+
+// CallAPIStreamMessagesWithTools 以完整的多轮消息数组调用 API（流式），支持传入原生 function calling 工具声明与流式 tool_calls 组装。
+func CallAPIStreamMessagesWithTools(ctx context.Context, apiCfg *config.APIConfig, messages []Message, tools []Tool, onChunk func(string)) (res CompletionResult, err error) {
 	// 全局并发闸门：限制同时打到中转站的请求数；等待槽位时也可被 ctx 取消
 	select {
 	case llmSem <- struct{}{}:
@@ -554,6 +635,7 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 		return CompletionResult{}, ctx.Err()
 	}
 	defer func() { <-llmSem }()
+	messages = normalizeMessagesForProvider(messages)
 	fullURL := normalizeURL(apiCfg)
 	tracker := TaskTokensFromContext(ctx)
 	ctx = WithStart(ctx) // 记录调用耗时（供 RecordSpan 写入日志）
@@ -565,11 +647,15 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 	}()
 
 	reqBody := ChatRequest{
-		Model:         apiCfg.Model,
-		Messages:      messages,
-		Stream:        true,
-		StreamOptions: &streamOptions{IncludeUsage: true},
-		MaxTokens:     apiCfg.MaxTokens,
+		Model:            apiCfg.Model,
+		Messages:         messages,
+		Stream:           true,
+		StreamOptions:    &streamOptions{IncludeUsage: true},
+		MaxTokens:        apiCfg.MaxTokens,
+		Temperature:      apiCfg.Temperature,
+		FrequencyPenalty: apiCfg.FrequencyPenalty,
+		PresencePenalty:  apiCfg.PresencePenalty,
+		Tools:            tools,
 	}
 
 	bts, err := json.Marshal(reqBody)
@@ -602,7 +688,11 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 	}
 
 	var fullContent strings.Builder
+	var reasoningBuf strings.Builder
+	streamToolMap := make(map[int]*ToolCall)
+	var streamToolIndices []int
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var finishReason string
 
 	for scanner.Scan() {
@@ -629,6 +719,35 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 			if delta.Choices[0].FinishReason != "" {
 				finishReason = delta.Choices[0].FinishReason
 			}
+			if rc := delta.Choices[0].Delta.ReasoningContent; rc != "" {
+				reasoningBuf.WriteString(rc)
+			}
+			if r := delta.Choices[0].Delta.Reasoning; r != "" {
+				reasoningBuf.WriteString(r)
+			}
+			for _, tcDelta := range delta.Choices[0].Delta.ToolCalls {
+				entry, ok := streamToolMap[tcDelta.Index]
+				if !ok {
+					entry = &ToolCall{}
+					streamToolMap[tcDelta.Index] = entry
+					streamToolIndices = append(streamToolIndices, tcDelta.Index)
+				}
+				if tcDelta.ID != "" {
+					entry.ID = tcDelta.ID
+				}
+				if tcDelta.Type != "" {
+					entry.Type = tcDelta.Type
+				}
+				if len(tcDelta.ExtraContent) > 0 {
+					entry.ExtraContent = tcDelta.ExtraContent
+				}
+				if tcDelta.Function.Name != "" {
+					entry.Function.Name += tcDelta.Function.Name
+				}
+				if tcDelta.Function.Arguments != "" {
+					entry.Function.Arguments += tcDelta.Function.Arguments
+				}
+			}
 			if delta.Choices[0].Delta.Content != "" {
 				chunk := delta.Choices[0].Delta.Content
 				fullContent.WriteString(chunk)
@@ -641,13 +760,38 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 			}
 		}
 	}
+	scanErr := scanner.Err()
+
+	for a := 1; a < len(streamToolIndices); a++ {
+		key := streamToolIndices[a]
+		b := a - 1
+		for b >= 0 && streamToolIndices[b] > key {
+			streamToolIndices[b+1] = streamToolIndices[b]
+			b--
+		}
+		streamToolIndices[b+1] = key
+	}
+	var assembledToolCalls []ToolCall
+	for _, idx := range streamToolIndices {
+		tc := *streamToolMap[idx]
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		assembledToolCalls = append(assembledToolCalls, tc)
+	}
 
 	result := fullContent.String()
-	if result == "" {
+	if result == "" && len(assembledToolCalls) == 0 {
 		if finishReason == "length" {
 			return CompletionResult{}, fmt.Errorf("流式响应为空（finish_reason=length）：%s", reasoningBudgetHint())
 		}
-		return CompletionResult{}, fmt.Errorf("流式响应为空")
+		if isSafetyFinishReason(finishReason) {
+			return CompletionResult{}, fmt.Errorf("流式响应被模型安全策略拦截（finish_reason=%s）：请检查章节是否含高危/血腥描写或切换模型/调整安全阈值", finishReason)
+		}
+		if strings.TrimSpace(reasoningBuf.String()) != "" {
+			return CompletionResult{}, fmt.Errorf("流式响应为空（finish_reason=%s，仅收到思考文本 %d 字，无正文输出）", finishReason, utf8.RuneCountInString(reasoningBuf.String()))
+		}
+		return CompletionResult{}, fmt.Errorf("流式响应为空（finish_reason=%s, scan_err=%v）", finishReason, scanErr)
 	}
 	if streamUsage != nil {
 		if tracker != nil {
@@ -665,5 +809,10 @@ func CallAPIStreamMessages(ctx context.Context, apiCfg *config.APIConfig, messag
 	} else if tracker != nil {
 		tracker.finishCall(0, 0, false, messages, result)
 	}
-	return CompletionResult{Content: result, FinishReason: finishReason}, nil
+	return CompletionResult{
+		Content:          result,
+		ReasoningContent: reasoningBuf.String(),
+		FinishReason:     finishReason,
+		ToolCalls:        assembledToolCalls,
+	}, nil
 }

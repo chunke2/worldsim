@@ -1,8 +1,7 @@
 <script>
-  import { api } from '../lib/api.js';
+  import { api, apiUpload } from '../lib/api.js';
   import { progress, config, streamingContent, streamingChapterIdx, taskRunning, addToast, showConfirm, outlineCharacterSuggestions, outlineCharacterShowSuggestions, settings } from '../lib/stores.js';
   import { t } from '../lib/i18n/index.js';
-  import { navigate } from '../lib/router.js';
   import { onMount, tick } from 'svelte';
   import ConfigChangePanel from '../components/ConfigChangePanel.svelte';
 
@@ -43,6 +42,47 @@
   let importPreview = null; // [{num,title,word_count,preview}]
   let importStatus = null;  // {active,total,cursor} 断点状态
   let continuationCount = 5;
+
+  // 上传大纲文件解析
+  let outlineFileInput;
+  let parsingOutlineFile = false;
+  let outlineParseMode = 'replace'; // replace | append
+
+  function triggerOutlineFileUpload(mode) {
+    outlineParseMode = mode;
+    outlineFileInput?.click();
+  }
+
+  async function handleOutlineFileSelected(e) {
+    const file = e.currentTarget.files?.[0];
+    if (!file) return;
+    parsingOutlineFile = true;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('mode', outlineParseMode);
+      const data = await apiUpload('/api/outline/parse-file', fd);
+      if (data.progress) {
+        progress.set(data.progress);
+      } else {
+        progress.set(await api('GET', '/api/progress'));
+      }
+      const arcsN = data.parsed_arcs || 0;
+      const chsN = data.parsed_chapters ?? data.parsed_count ?? 0;
+      if (arcsN > 0 && chsN > 0) {
+        addToast(`已从「${file.name}」解析导入 ${arcsN} 卷、${chsN} 章大纲`, 'success');
+      } else if (arcsN > 0) {
+        addToast(`已从「${file.name}」解析导入 ${arcsN} 卷骨架（可点击每卷生成章节大纲）`, 'success');
+      } else {
+        addToast(`已从「${file.name}」成功解析并导入 ${chsN} 章大纲`, 'success');
+      }
+    } catch (err) {
+      addToast(err.message || '上传解析失败', 'error');
+    } finally {
+      parsingOutlineFile = false;
+      if (outlineFileInput) outlineFileInput.value = '';
+    }
+  }
 
   onMount(refreshImportStatus);
   $: if (!$taskRunning) refreshImportStatus();
@@ -90,6 +130,57 @@
   let appendArcGoal = '';
   let appendArcCount = 20;
 
+  // 每卷单独编辑卷纲 + 上传分卷文件
+  let editingArcId = -1;
+  let editArcTitle = '';
+  let editArcGoal = '';
+  let arcFileInput;
+  let targetArcIdForUpload = -1;
+  let parsingArcFileId = -1;
+
+  function startEditArc(arc) {
+    editingArcId = arc.id;
+    editArcTitle = arc.title || '';
+    editArcGoal = arc.goal || '';
+  }
+
+  async function saveArcMeta(arc) {
+    try {
+      const res = await api('PUT', `/api/arcs/${arc.id}`, {
+        title: editArcTitle.trim(),
+        goal: editArcGoal.trim(),
+      });
+      if (res.progress) progress.set(res.progress);
+      editingArcId = -1;
+      addToast('卷纲已保存', 'success');
+    } catch (e) { addToast(e.message, 'error'); }
+  }
+
+  function triggerArcFileUpload(arc) {
+    targetArcIdForUpload = arc.id;
+    arcFileInput?.click();
+  }
+
+  async function handleArcFileSelected(e) {
+    const file = e.currentTarget.files?.[0];
+    if (!file || targetArcIdForUpload < 0) return;
+    const arcId = targetArcIdForUpload;
+    parsingArcFileId = arcId;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const data = await apiUpload(`/api/arcs/${arcId}/parse-file`, fd);
+      if (data.progress) progress.set(data.progress);
+      addToast(`已从「${file.name}」解析并导入 ${data.parsed_chapters || 0} 章到本卷`, 'success');
+    } catch (err) {
+      addToast(err.message || '解析分卷文件失败', 'error');
+    } finally {
+      parsingArcFileId = -1;
+      targetArcIdForUpload = -1;
+      if (arcFileInput) arcFileInput.value = '';
+    }
+  }
+
   function arcChapterCounts(arc) {
     const inRange = chapters.filter(c => c.num >= arc.start_ch && c.num <= arc.end_ch);
     return { outlined: inRange.length, total: arc.end_ch - arc.start_ch + 1 };
@@ -131,7 +222,7 @@
         await api('POST', '/api/outline/confirm');
         progress.set(await api('GET', '/api/progress'));
         addToast($t('outline.toasts.outlineConfirmed'), 'success');
-        navigate('writing');
+        window.location.hash = '#writing';
       } catch (e) { addToast(e.message, 'error'); }
     });
   }
@@ -231,6 +322,21 @@
   }
 </script>
 
+<input
+  bind:this={outlineFileInput}
+  type="file"
+  class="hidden"
+  accept=".txt,.md,.markdown,.json,.csv,.yaml,.yml,.docx"
+  on:change={handleOutlineFileSelected}
+/>
+<input
+  bind:this={arcFileInput}
+  type="file"
+  class="hidden"
+  accept=".txt,.md,.markdown,.json,.csv,.yaml,.yml,.docx"
+  on:change={handleArcFileSelected}
+/>
+
 <div class="space-y-3">
   {#if !hasOutline}
     <!-- 空状态 -->
@@ -238,12 +344,19 @@
       <div class="text-5xl mb-3">📝</div>
       <p class="text-base mb-1">{$t('outline.empty.title')}</p>
       <p class="text-sm text-base-content/35 mb-6">{$t('outline.empty.hint')}</p>
-      <div class="flex justify-center gap-2">
-        <button class="btn btn-primary btn-sm" on:click={generateOutline} disabled={$taskRunning}>{$t('outline.btn.generate')}</button>
-        <button class="btn btn-secondary btn-sm" on:click={generateSkeleton} disabled={$taskRunning}>{$t('outline.btn.skeleton')}</button>
-        <button class="btn btn-ghost btn-sm" on:click={() => showImport = !showImport} disabled={$taskRunning}>{$t('outline.btn.import')}</button>
+      <div class="flex justify-center gap-2 flex-wrap">
+        <button class="btn btn-primary btn-sm" on:click={generateOutline} disabled={$taskRunning || parsingOutlineFile}>{$t('outline.btn.generate')}</button>
+        <button class="btn btn-secondary btn-sm" on:click={generateSkeleton} disabled={$taskRunning || parsingOutlineFile}>{$t('outline.btn.skeleton')}</button>
+        <button class="btn btn-accent btn-sm" on:click={() => triggerOutlineFileUpload('replace')} disabled={$taskRunning || parsingOutlineFile}>
+          {#if parsingOutlineFile}
+            <span class="loading loading-spinner loading-xs"></span>正在解析大纲...
+          {:else}
+            📄 上传大纲文件解析
+          {/if}
+        </button>
+        <button class="btn btn-ghost btn-sm" on:click={() => showImport = !showImport} disabled={$taskRunning || parsingOutlineFile}>{$t('outline.btn.import')}</button>
       </div>
-      <p class="text-xs text-base-content/35 mt-2">{$t('outline.empty.arcHint')}</p>
+      <p class="text-xs text-base-content/35 mt-2">{$t('outline.empty.arcHint')}（支持上传 .md / .txt / .docx / .json 大纲文件自动解析）</p>
     </div>
 
     {#if showImport}
@@ -323,9 +436,16 @@
         <div class="flex items-center gap-2 flex-wrap">
           <h3 class="text-base font-semibold flex-1 min-w-0 truncate">📖 {displayTitle || $t('common.untitled')}</h3>
           {#if inOutlinePhase}
-            <button class="btn btn-success btn-xs" on:click={confirmOutline} disabled={$taskRunning || chapters.length === 0}>{$t('outline.btn.confirm')}</button>
+            <button class="btn btn-success btn-xs" on:click={confirmOutline} disabled={$taskRunning || parsingOutlineFile || chapters.length === 0}>{$t('outline.btn.confirm')}</button>
           {/if}
-          <button class="btn btn-ghost btn-xs" on:click={() => showRevise = !showRevise} disabled={$taskRunning}>{$t('outline.btn.revise')}</button>
+          <button class="btn btn-accent btn-xs" on:click={() => triggerOutlineFileUpload('append')} disabled={$taskRunning || parsingOutlineFile} title="上传分卷大纲文件并追加到当前章节之后">
+            {#if parsingOutlineFile}
+              <span class="loading loading-spinner loading-xs"></span>解析中...
+            {:else}
+              📄 追加大纲文件
+            {/if}
+          </button>
+          <button class="btn btn-ghost btn-xs" on:click={() => showRevise = !showRevise} disabled={$taskRunning || parsingOutlineFile}>{$t('outline.btn.revise')}</button>
           {#if hasAccepted}
             <div class="join">
               <input type="number" min="1" max="50" class="input input-xs join-item w-14" bind:value={continuationCount} disabled={$taskRunning} />
@@ -394,7 +514,7 @@
             {#each arcs as arc, i (arc.id)}
               {@const counts = arcChapterCounts(arc)}
               <div class="bg-base-300 rounded-lg p-2.5">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1.5 flex-wrap">
                   <span class="text-sm font-bold text-base-content/40 shrink-0">{$t('outline.arcs.volLabel', { n: i + 1 })}</span>
                   <span class="text-sm font-medium flex-1 min-w-0 truncate">{arc.title}</span>
                   <span class="text-xs text-base-content/40 shrink-0">{$t('outline.arcs.range', { start: arc.start_ch, end: arc.end_ch })}</span>
@@ -402,14 +522,41 @@
                   {#if arc.summary}
                     <span class="badge badge-xs badge-info">{$t('outline.arcs.summaryDone')}</span>
                   {/if}
-                  <button class="btn btn-primary btn-xs shrink-0" on:click={() => generateArcOutline(arc)} disabled={$taskRunning}>
+                  <button
+                    class="btn btn-accent btn-xs shrink-0"
+                    on:click={() => triggerArcFileUpload(arc)}
+                    disabled={$taskRunning || parsingArcFileId !== -1}
+                    title="上传本卷大纲文件（如 vol1_outline.md）直接生成本卷大纲与章纲"
+                  >
+                    {#if parsingArcFileId === arc.id}
+                      <span class="loading loading-spinner loading-xs"></span>解析中...
+                    {:else}
+                      📄 上传本卷文件
+                    {/if}
+                  </button>
+                  <button class="btn btn-primary btn-xs shrink-0" on:click={() => generateArcOutline(arc)} disabled={$taskRunning || parsingArcFileId !== -1}>
                     {counts.outlined > 0 ? $t('outline.arcs.regenOutline') : $t('outline.arcs.genOutline')}
                   </button>
-                  <button class="btn btn-ghost btn-xs shrink-0" on:click={() => { arcReqOpenId = arcReqOpenId === arc.id ? -1 : arc.id; arcRequirements = ''; }} disabled={$taskRunning}>+</button>
+                  <button class="btn btn-ghost btn-xs shrink-0" on:click={() => startEditArc(arc)} disabled={$taskRunning} title="编辑本卷大纲">✏️</button>
+                  <button class="btn btn-ghost btn-xs shrink-0" on:click={() => { arcReqOpenId = arcReqOpenId === arc.id ? -1 : arc.id; arcRequirements = ''; }} disabled={$taskRunning} title="填写生成本卷章纲的额外要求">+</button>
                 </div>
-                {#if arc.goal}
-                  <p class="text-xs text-base-content/50 mt-1 line-clamp-2">{arc.goal}</p>
+
+                {#if editingArcId === arc.id}
+                  <div class="mt-2 space-y-1.5 bg-base-200 rounded p-2">
+                    <input type="text" class="input input-xs input-bordered w-full" bind:value={editArcTitle} placeholder="卷名" />
+                    <textarea class="textarea textarea-xs textarea-bordered w-full h-24 text-xs leading-relaxed" bind:value={editArcGoal} placeholder="本卷完整大纲 / 核心目标 / 主要冲突..."></textarea>
+                    <div class="flex justify-end gap-1.5">
+                      <button class="btn btn-ghost btn-xs" on:click={() => editingArcId = -1}>取消</button>
+                      <button class="btn btn-success btn-xs" on:click={() => saveArcMeta(arc)}>保存卷纲</button>
+                    </div>
+                  </div>
+                {:else if arc.goal}
+                  <details class="mt-1">
+                    <summary class="text-xs text-base-content/55 cursor-pointer select-none line-clamp-2">{arc.goal}</summary>
+                    <div class="text-xs text-base-content/75 whitespace-pre-wrap mt-1 bg-base-200/60 rounded p-2">{arc.goal}</div>
+                  </details>
                 {/if}
+
                 {#if arcReqOpenId === arc.id}
                   <textarea class="textarea textarea-sm w-full h-14 text-sm mt-2" bind:value={arcRequirements} placeholder={$t('outline.arcs.reqPlaceholder')} disabled={$taskRunning}></textarea>
                 {/if}

@@ -549,6 +549,11 @@
                 <span class="w-2 h-2 rounded-full shrink-0 {statusMeta[c.status]?.dot || ''}"></span>
                 <span class="text-base-content/50 w-6 shrink-0 text-right">{c.num}</span>
                 <span class="flex-1 text-left truncate text-sm">{c.title}</span>
+                {#if c.fact_check_status === 'passed'}
+                  <span class="text-success text-xs shrink-0" title="事实核查通过">✓</span>
+                {:else if c.fact_check_status === 'failed'}
+                  <span class="text-error text-xs shrink-0" title="事实核查未通过">⚠</span>
+                {/if}
                 {#if i === currentIdx && c.status !== 'accepted'}
                   <span class="badge badge-primary badge-xs shrink-0">{$t('writing.tag.current')}</span>
                 {/if}
@@ -565,6 +570,11 @@
             <div class="card-body p-4 gap-2">
               <div class="flex items-center gap-2 flex-wrap">
                 <h2 class="card-title text-base flex-1 min-w-0">{$t('writing.chapter.title', { num: ch.num, title: ch.title })}</h2>
+                {#if ch.fact_check_status === 'passed'}
+                  <span class="badge badge-sm badge-success badge-outline" title={ch.fact_check_basis || '事实核查通过'}>✓ 核查通过</span>
+                {:else if ch.fact_check_status === 'failed'}
+                  <span class="badge badge-sm badge-error" title={ch.fact_check_issues || '事实核查未通过'}>⚠ 核查未通过</span>
+                {/if}
                 <span class="badge badge-sm {statusMeta[ch.status]?.cls || 'badge-ghost'}">{statusMeta[ch.status]?.label || ch.status}</span>
                 {#if showTaskTokens}
                   <TaskTokenBadge className="text-xs text-base-content/40 font-mono" />
@@ -584,6 +594,28 @@
                 <details class="bg-base-300 rounded">
                   <summary class="p-2 text-xs text-base-content/50 cursor-pointer select-none">{$t('writing.chapter.summary')}</summary>
                   <div class="px-2 pb-2 text-sm text-base-content/70 whitespace-pre-wrap">{ch.summary}</div>
+                </details>
+              {/if}
+
+              {#if ch.fact_check_status}
+                <details class="rounded border {ch.fact_check_status === 'passed' ? 'bg-success/10 border-success/30' : 'bg-error/10 border-error/30'}">
+                  <summary class="p-2 text-xs cursor-pointer select-none flex items-center justify-between gap-2">
+                    <span class="font-medium {ch.fact_check_status === 'passed' ? 'text-success' : 'text-error'}">
+                      🛡️ 事实核查：{ch.fact_check_status === 'passed' ? '已通过 ✓' : '未通过 ⚠'}
+                    </span>
+                    <span class="text-base-content/50 truncate">{ch.fact_check_basis || ''}</span>
+                  </summary>
+                  <div class="px-2 pb-2 text-xs space-y-1 text-base-content/80">
+                    {#if ch.fact_check_basis}
+                      <div><span class="font-medium">核查依据：</span>{ch.fact_check_basis}</div>
+                    {/if}
+                    {#if ch.fact_check_issues}
+                      <div class="text-error whitespace-pre-wrap"><span class="font-medium">发现问题：</span>{ch.fact_check_issues}</div>
+                    {/if}
+                    <div class="pt-0.5">
+                      <button class="link link-primary text-xs" on:click={() => navigate('settings')}>前往「设定」管理核心规则与禁令 →</button>
+                    </div>
+                  </div>
                 </details>
               {/if}
 

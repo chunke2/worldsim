@@ -29,7 +29,40 @@ var (
 	// 匹配 AI 常见的元信息前缀行
 	chapterMetaPreambleZH = regexp.MustCompile(`(?i)^(以下是|下面是|以上是|这是)?(以下为|以下是)?(修订后|修改后|润色后|重写后)?(的)?(完整)?(全文)?(第\s*\d+\s*章)?(正文|全文|完整正文|修订后正文)?[：:。.]?\s*$`)
 	chapterMetaPreambleEN = regexp.MustCompile(`(?i)^(here\s+(?:is|are)|below\s+is|the\s+following\s+is|revised|full)\b.*(?:chapter|text|prose|content|version)`)
+	trailingMetaHeaderRe  = regexp.MustCompile(`(?i)^(?:#{1,4}\s*(?:红线|人设红线|事故红线|设定|自检|写作优先级|核查|修改说明|修订说明|创作宪法|注意事项|大纲|Redline|Self[- ]?Check|Revision Notes|Author'?s? Notes)|【(?:红线|自检|核查|修改说明|修订说明|设定|总结|写作优先级|附注)[^】]*】|(?:红线总结|修改说明|修订说明|改稿说明|自检清单|自检结果|附注)[：:])`)
 )
+
+// stripTrailingMetaSections removes trailing code blocks or leaked rubric/redline checklists
+// emitted after at least 100 runes of story prose.
+func stripTrailingMetaSections(content string) string {
+	lines := strings.Split(content, "\n")
+	cumRunes := 0
+	cutIdx := -1
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if cumRunes >= 100 && trimmed != "" {
+			if strings.HasPrefix(trimmed, "```") || trailingMetaHeaderRe.MatchString(trimmed) {
+				cutIdx = i
+				break
+			}
+		}
+		cumRunes += len([]rune(trimmed))
+	}
+	if cutIdx < 0 {
+		return content
+	}
+	lines = lines[:cutIdx]
+	for len(lines) > 0 {
+		tail := strings.TrimSpace(lines[len(lines)-1])
+		switch tail {
+		case "", "……", "...", "---", "***", "——", "—":
+			lines = lines[:len(lines)-1]
+		default:
+			return strings.Join(lines, "\n")
+		}
+	}
+	return ""
+}
 
 // stripChapterMetaProse trims common AI-emitted chapter framing lines from prose boundaries.
 // ponytail: line-based heuristics only; won't catch inline meta. Upgrade: model instructions + structured output.
@@ -38,7 +71,8 @@ func stripChapterMetaProse(content string, lang string) string {
 	if content == "" {
 		return content
 	}
-	lines := strings.Split(content, "\n")
+	content = stripTrailingMetaSections(content)
+	lines := strings.Split(strings.TrimSpace(content), "\n")
 	for len(lines) > 0 && isChapterMetaLine(strings.TrimSpace(lines[0]), lang) {
 		lines = lines[1:]
 	}
@@ -125,6 +159,9 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 	if state.CurrentChapterIndex >= len(state.Chapters) {
 		return fmt.Errorf("所有章节已完成")
 	}
+	if state.ProjectDir == "" && progressPath != "" {
+		state.ProjectDir = filepath.Dir(progressPath)
+	}
 
 	i := state.CurrentChapterIndex
 	ch := &state.Chapters[i]
@@ -168,19 +205,36 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 
 	maxFactCheckRetries := 3
 	extraConstraints := ""
-	var accumulatedIssues []string
+	var latestIssues []string
+	var lastFailedIssues string
 
 	for attempt := 0; attempt <= maxFactCheckRetries; attempt++ {
 		if ctx.Err() != nil {
 			return fmt.Errorf("任务已取消")
 		}
-		logger.StepInfo(2, 6, "正在构思并撰写正文...")
-		content, err := generateChapterContentWithLengthControl(ctx, apiCfg, cfg, state, i, settings, extraConstraints, skills, logger)
-		if err != nil {
-			return err
+		var content string
+		var err error
+		if attempt > 0 && strings.TrimSpace(ch.Content) != "" && strings.TrimSpace(lastFailedIssues) != "" {
+			logger.StepInfo(2, 6, "正在按事实核查结果进行局部最小修订...")
+			feedback := formatFactCheckMinimalRevisionFeedback(lastFailedIssues, cfg.Language)
+			content, err = reviseChapterContentStream(ctx, apiCfg, cfg, state, i, feedback, settings, logger)
+			if err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				logger.Warn(fmt.Sprintf("局部最小修订失败，回退至重新生成正文: %v", err))
+				content = ""
+			}
 		}
-		if content == "" {
-			return fmt.Errorf("正文生成失败或被取消")
+		if strings.TrimSpace(content) == "" {
+			logger.StepInfo(2, 6, "正在构思并撰写正文...")
+			content, err = generateChapterContentWithLengthControl(ctx, apiCfg, cfg, state, i, settings, extraConstraints, skills, logger)
+			if err != nil {
+				return err
+			}
+			if content == "" {
+				return fmt.Errorf("正文生成失败或被取消")
+			}
 		}
 		ch.Content = content
 		logger.InfoKey("log.prose_done", prose.CountProseUnits(content))
@@ -195,11 +249,16 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 
 		logger.StepInfo(4, 6, "正在对本章进行事实核查...")
 		historySummary := buildHistorySummary(state, i)
-		factCheckResult := generateChapterFactCheckWithRetryLog(ctx, apiCfg, cfg, state, i, content, historySummary, logger)
+		factCheckResult, basis := generateChapterFactCheckWithRetryLog(ctx, apiCfg, cfg, state, i, settings, filepath.Dir(progressPath), content, historySummary, logger)
 
 		failed, issues := parseFactCheckResult(factCheckResult)
+		ch.FactCheckBasis = basis
+		ch.FactCheckAt = time.Now().Format(time.RFC3339)
 		if failed {
-			accumulatedIssues = mergeUniqueIssues(accumulatedIssues, splitFactCheckIssues(issues))
+			ch.FactCheckStatus = "failed"
+			ch.FactCheckIssues = issues
+			lastFailedIssues = issues
+			latestIssues = splitFactCheckIssues(issues)
 			if attempt < maxFactCheckRetries {
 				logger.WarnKey("log.factcheck_retry", ch.Num, attempt+1)
 				logger.WarnKey("log.factcheck_details", issues)
@@ -207,7 +266,7 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 			}
 
 			logger.WarnKey("log.factcheck_max_retries")
-			analysis, err := analyzeWritingConflict(ctx, apiCfg, cfg, state, i, content, accumulatedIssues, logger)
+			analysis, err := analyzeWritingConflict(ctx, apiCfg, cfg, state, i, content, latestIssues, logger)
 			if err != nil {
 				logger.WarnKey("log.conflict_analyze_failed", err)
 				break
@@ -216,12 +275,29 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 			if analysis.Reconcilable && strings.TrimSpace(analysis.ExtraConstraints) != "" {
 				logger.InfoKey("log.conflict_retry")
 				extraConstraints = strings.TrimSpace(analysis.ExtraConstraints)
-				content, err = generateChapterContentWithLengthControl(ctx, apiCfg, cfg, state, i, settings, extraConstraints, skills, logger)
-				if err != nil {
-					return err
+				revisionIssues := lastFailedIssues
+				if cfg.Language == "en" {
+					revisionIssues = strings.TrimSpace(lastFailedIssues + "\nAdditional constraints: " + extraConstraints)
+				} else {
+					revisionIssues = strings.TrimSpace(lastFailedIssues + "\n补充约束：" + extraConstraints)
 				}
-				if content == "" {
-					return fmt.Errorf("正文生成失败或被取消")
+				feedback := formatFactCheckMinimalRevisionFeedback(revisionIssues, cfg.Language)
+				content, err = reviseChapterContentStream(ctx, apiCfg, cfg, state, i, feedback, settings, logger)
+				if err != nil {
+					if ctx.Err() != nil {
+						return err
+					}
+					logger.Warn(fmt.Sprintf("冲突收敛最小修订失败，回退至带约束重新生成: %v", err))
+					content = ""
+				}
+				if strings.TrimSpace(content) == "" {
+					content, err = generateChapterContentWithLengthControl(ctx, apiCfg, cfg, state, i, settings, extraConstraints, skills, logger)
+					if err != nil {
+						return err
+					}
+					if content == "" {
+						return fmt.Errorf("正文生成失败或被取消")
+					}
 				}
 				ch.Content = content
 				summary = generateChapterSummaryWithRetryLog(ctx, apiCfg, cfg, content, logger)
@@ -229,17 +305,24 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 					return fmt.Errorf("摘要提炼失败或被取消")
 				}
 				ch.Summary = summary
-				factCheckResult = generateChapterFactCheckWithRetryLog(ctx, apiCfg, cfg, state, i, content, historySummary, logger)
+				factCheckResult, basis = generateChapterFactCheckWithRetryLog(ctx, apiCfg, cfg, state, i, settings, filepath.Dir(progressPath), content, historySummary, logger)
+				ch.FactCheckBasis = basis
+				ch.FactCheckAt = time.Now().Format(time.RFC3339)
 				failed, issues = parseFactCheckResult(factCheckResult)
 				if failed {
-					accumulatedIssues = mergeUniqueIssues(accumulatedIssues, splitFactCheckIssues(issues))
+					ch.FactCheckStatus = "failed"
+					ch.FactCheckIssues = issues
+					lastFailedIssues = issues
+					latestIssues = splitFactCheckIssues(issues)
 				} else {
+					ch.FactCheckStatus = "passed"
+					ch.FactCheckIssues = ""
 					logger.InfoKey("log.factcheck_constraint_pass")
 					break
 				}
 			}
 
-			conflict := buildWritingConflict(state, i, accumulatedIssues, analysis)
+			conflict := buildWritingConflict(state, i, latestIssues, analysis)
 			lang := cfg.Language
 			conflict.SuggestedActions = ensureConflictActions(conflict.SuggestedActions, lang)
 			state.PendingWritingConflict = conflict
@@ -249,6 +332,8 @@ func GenerateChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *c
 			logger.WritingConflict(conflict)
 			return &WritingConflictError{Conflict: conflict}
 		}
+		ch.FactCheckStatus = "passed"
+		ch.FactCheckIssues = ""
 		logger.InfoKey("log.factcheck_pass")
 		break
 	}
@@ -501,7 +586,26 @@ func ConfirmChapterAction(state *Progress, progressPath string) error {
 	return SaveProgress(progressPath, state)
 }
 
+func proseAPIConfig(apiCfg *config.APIConfig) *config.APIConfig {
+	if apiCfg != nil && apiCfg.Novel != nil {
+		return apiCfg.NovelConfig()
+	}
+	return apiCfg
+}
+
+func formatStyleAnchorBlock(projectDir, lang string, maxBytes int) string {
+	anchor := BuildStyleAnchorContext(projectDir, maxBytes)
+	if anchor == "" {
+		return ""
+	}
+	if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+		return "[Golden Style Anchor (highest prose-voice priority: imitate ONLY the cadence, restraint, short-paragraph breathing room, and natural dialogue feel below; NEVER reuse or repeat specific plot events from the sample)]\n" + anchor
+	}
+	return "【黄金样章风格锚点（最高文风优先级：只模仿以下样本的语速、留白、白描克制感、短段呼吸感与真人对话质感；严禁复述或照搬样章中的任何具体情节）】\n" + anchor
+}
+
 func generateChapterContentStream(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, idx int, settings *ProjectSettings, extraWritingConstraints string, skills []Skill, logger *sse.LogBroadcaster) (string, error) {
+	ctx = llm.WithSpan(ctx, "正文写作")
 	ch := state.Chapters[idx]
 	lang := cfg.Language
 
@@ -550,9 +654,21 @@ func generateChapterContentStream(ctx context.Context, apiCfg *config.APIConfig,
 	if block := formatExtraWritingConstraintsBlock(extraWritingConstraints, lang); block != "" {
 		userPrompt += "\n\n" + block
 	}
+	if state.ProjectDir != "" {
+		if codexBlock := BuildCodexContext(state.ProjectDir, ch.Outline, 16000); codexBlock != "" {
+			userPrompt += "\n\n" + codexBlock
+		}
+		if docsBlock := BuildPinnedDocsContext(state.ProjectDir, 24000); docsBlock != "" {
+			userPrompt += "\n\n【权威参考文档（写作时严格遵循）】\n" + docsBlock
+		}
+		if anchorBlock := formatStyleAnchorBlock(state.ProjectDir, lang, 9000); anchorBlock != "" {
+			userPrompt += "\n\n" + anchorBlock
+		}
+	}
 	if skillsContent := FormatSkillsContent(GetEnabledSkills(skills, cfg.SkillConfig)); skillsContent != "" {
 		userPrompt += "\n\n" + skillsContent
 	}
+	userPrompt = appendProseOutputGuard(userPrompt, lang)
 
 	systemPrompt := state.CorePrompt
 	if systemPrompt == "" {
@@ -565,7 +681,7 @@ func generateChapterContentStream(ctx context.Context, apiCfg *config.APIConfig,
 
 	// 通知前端清空流式缓冲（事实核查重试/自动连写时避免内容叠加）
 	logger.StreamStart(idx)
-	content, err := llm.CallAPIStream(ctx, apiCfg, systemPrompt, userPrompt, onChunk)
+	content, err := llm.CallAPIStream(ctx, proseAPIConfig(apiCfg), systemPrompt, userPrompt, onChunk)
 	if err != nil {
 		return "", err
 	}
@@ -599,6 +715,7 @@ func generateChapterContentStreamWithRetryLog(ctx context.Context, apiCfg *confi
 }
 
 func generateChapterSummary(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, content string) (string, error) {
+	ctx = llm.WithSpan(ctx, "章节摘要")
 	userPrompt := config.RenderPrompt(cfg.Prompts.ChapterSummary, map[string]string{
 		"ChapterContent": content,
 	})
@@ -633,11 +750,99 @@ func generateChapterSummaryWithRetryLog(ctx context.Context, apiCfg *config.APIC
 	}
 }
 
-func generateChapterFactCheck(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, idx int, content string, historySummary string) (string, error) {
+func formatCoreRulesForFactCheck(settings *ProjectSettings, lang string) (string, int) {
+	if settings == nil || len(settings.Worldview) == 0 {
+		return "", 0
+	}
+	var lines []string
+	for _, wv := range settings.Worldview {
+		if wv.Category != "rule" {
+			continue
+		}
+		name := strings.TrimSpace(wv.Name)
+		desc := strings.TrimSpace(wv.Description)
+		if name == "" && desc == "" {
+			continue
+		}
+		if name != "" && desc != "" {
+			lines = append(lines, fmt.Sprintf("- [%s] %s", name, desc))
+		} else if name != "" {
+			lines = append(lines, "- "+name)
+		} else {
+			lines = append(lines, "- "+desc)
+		}
+	}
+	if len(lines) == 0 {
+		return "", 0
+	}
+	if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+		return "[Core numeric boundaries & hard prohibitions (must verify line by line)]\n" + strings.Join(lines, "\n"), len(lines)
+	}
+	return "【核心数值与硬禁令清单（必须逐条核查，违背即判定不通过）】\n" + strings.Join(lines, "\n"), len(lines)
+}
+
+func buildFactCheckBasis(state *Progress, idx int, ruleCount int, lang string) string {
+	var parts []string
+	if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+		if idx > 0 {
+			parts = append(parts, "Prior summary")
+		}
+		if strings.TrimSpace(state.Chapters[idx].Outline) != "" {
+			parts = append(parts, "Chapter outline")
+		}
+		if buildOutlineConstraintsForLang(state, idx, lang) != "" {
+			parts = append(parts, "Future outline spoiler guard")
+		}
+		if buildMemoryForLang(state, idx, lang) != "" {
+			parts = append(parts, "Memory entries")
+		}
+		if ruleCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d core rule(s)/prohibition(s)", ruleCount))
+		}
+		return strings.Join(parts, " + ")
+	}
+	if idx > 0 {
+		parts = append(parts, "前文摘要")
+	}
+	if strings.TrimSpace(state.Chapters[idx].Outline) != "" {
+		parts = append(parts, "本章大纲")
+	}
+	if buildOutlineConstraintsForLang(state, idx, lang) != "" {
+		parts = append(parts, "后续大纲防剧透约束")
+	}
+	if buildMemoryForLang(state, idx, lang) != "" {
+		parts = append(parts, "记忆库")
+	}
+	if ruleCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 条核心规则/硬禁令", ruleCount))
+	}
+	return strings.Join(parts, " + ")
+}
+
+func generateChapterFactCheck(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, idx int, settings *ProjectSettings, projectDir string, content string, historySummary string) (string, string, error) {
+	ctx = llm.WithSpan(ctx, "事实核查")
 	ch := state.Chapters[idx]
 	lang := cfg.Language
 	outlineConstraints := buildOutlineConstraintsForLang(state, idx, lang)
 	memoryContext := buildMemoryForLang(state, idx, lang)
+	coreRulesBlock, ruleCount := formatCoreRulesForFactCheck(settings, lang)
+	pinnedDocs := BuildPinnedDocsContext(projectDir, 28000)
+	codexContext := BuildCodexContext(projectDir, ch.Outline+"\n"+content, 20000)
+	basis := buildFactCheckBasis(state, idx, ruleCount, lang)
+	if codexContext != "" {
+		if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+			basis += " + Glossary/Power/Abilities"
+		} else {
+			basis += " + 术语/战力/能力档案"
+		}
+	}
+	if pinnedDocs != "" {
+		if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+			basis += " + Pinned authoritative docs"
+		} else {
+			basis += " + 权威参考文档"
+		}
+	}
 
 	userPrompt := config.RenderPrompt(cfg.Prompts.FactCheck, map[string]string{
 		"ChapterContent":     content,
@@ -669,24 +874,34 @@ func generateChapterFactCheck(ctx context.Context, apiCfg *config.APIConfig, cfg
 			userPrompt = appendIfMissingPlaceholder(cfg.Prompts.FactCheck, userPrompt, "{{.Memory}}", memoryContext)
 		}
 	}
+	if coreRulesBlock != "" {
+		userPrompt += "\n\n" + coreRulesBlock
+	}
+	if codexContext != "" {
+		userPrompt += "\n\n" + codexContext
+	}
+	if pinnedDocs != "" {
+		userPrompt += "\n\n【权威参考文档（不得违背）】\n" + pinnedDocs
+	}
 
 	systemPrompt := i18n.SystemPromptFor(lang, "fact_checker_json")
-	return llm.CallAPI(ctx, apiCfg, systemPrompt, userPrompt)
+	res, err := llm.CallAPI(ctx, apiCfg, systemPrompt, userPrompt)
+	return res, basis, err
 }
 
-func generateChapterFactCheckWithRetryLog(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, idx int, content string, historySummary string, logger *sse.LogBroadcaster) string {
+func generateChapterFactCheckWithRetryLog(ctx context.Context, apiCfg *config.APIConfig, cfg *config.Config, state *Progress, idx int, settings *ProjectSettings, projectDir string, content string, historySummary string, logger *sse.LogBroadcaster) (string, string) {
 	retryCount := 0
 	for {
 		if ctx.Err() != nil {
-			return ""
+			return "", ""
 		}
-		result, err := generateChapterFactCheck(ctx, apiCfg, cfg, state, idx, content, historySummary)
+		result, basis, err := generateChapterFactCheck(ctx, apiCfg, cfg, state, idx, settings, projectDir, content, historySummary)
 		if err == nil && result != "" {
-			return result
+			return result, basis
 		}
 		if llm.IsFatalAPIError(err) {
 			logger.ErrorKey("log.fatal_no_retry", err)
-			return ""
+			return "", basis
 		}
 
 		retryCount++
@@ -695,7 +910,7 @@ func generateChapterFactCheckWithRetryLog(ctx context.Context, apiCfg *config.AP
 		select {
 		case <-time.After(time.Duration(waitTime) * time.Second):
 		case <-ctx.Done():
-			return ""
+			return "", basis
 		}
 	}
 }
@@ -818,6 +1033,7 @@ func reviseChapterSegment(ctx context.Context, apiCfg *config.APIConfig, cfg *co
 		"UserFeedback":     feedbackForAI,
 	})
 	userPrompt = appendIfMissingPlaceholder(cfg.Prompts.ChapterSegmentRevision, userPrompt, "{{.WritingPOV}}", formatWritingPOVBlock(cfg.Story.WritingPOV, lang))
+	userPrompt = appendRevisionAuthoritativeContext(userPrompt, cfg, state, ch.Outline+"\n"+segmentOriginal)
 
 	systemPrompt := state.CorePrompt
 	if systemPrompt == "" {
@@ -825,7 +1041,7 @@ func reviseChapterSegment(ctx context.Context, apiCfg *config.APIConfig, cfg *co
 	}
 	systemPrompt += i18n.SystemPromptFor(lang, "chapter_revision_suffix")
 
-	rawResp := llm.CallAPIWithRetryLog(ctx, apiCfg, systemPrompt, userPrompt, logger)
+	rawResp := llm.CallAPIWithRetryLog(ctx, proseAPIConfig(apiCfg), systemPrompt, userPrompt, logger)
 	if rawResp == "" {
 		return "", fmt.Errorf("局部修订 API 调用失败或被取消")
 	}
@@ -841,6 +1057,14 @@ func reviseChapterSegment(ctx context.Context, apiCfg *config.APIConfig, cfg *co
 		out[i] = newParas[k]
 	}
 	return strings.Join(out, sep), nil
+}
+
+func formatFactCheckMinimalRevisionFeedback(issues, lang string) string {
+	cleaned := strings.TrimSpace(issues)
+	if lang == "en" {
+		return "Perform a minimal, targeted revision on the current draft ONLY to resolve the following fact-check issues while preserving existing plot beats, pacing, prose voice, and already valid facts:\n" + cleaned
+	}
+	return "请对当前正文做最小化局部修订，仅修正以下事实核查指出的具体问题，严禁推倒重写，其余情节、节奏、文风以及本身成立的事实与公开数据（如既定全长、铭牌数字等）一律保留：\n" + cleaned
 }
 
 // reviseChapterContentStream 基于原文做最小化修订（流式）。
@@ -879,6 +1103,7 @@ func reviseChapterContentStream(ctx context.Context, apiCfg *config.APIConfig, c
 		"UserFeedback":     userFeedback,
 	})
 	userPrompt = appendIfMissingPlaceholder(cfg.Prompts.ChapterRevision, userPrompt, "{{.WritingPOV}}", formatWritingPOVBlock(cfg.Story.WritingPOV, lang))
+	userPrompt = appendRevisionAuthoritativeContext(userPrompt, cfg, state, ch.Outline+"\n"+ch.Content)
 
 	systemPrompt := state.CorePrompt
 	if systemPrompt == "" {
@@ -891,7 +1116,7 @@ func reviseChapterContentStream(ctx context.Context, apiCfg *config.APIConfig, c
 	}
 
 	logger.StreamStart(chapterIdx)
-	content, err := llm.CallAPIStream(ctx, apiCfg, systemPrompt, userPrompt, onChunk)
+	content, err := llm.CallAPIStream(ctx, proseAPIConfig(apiCfg), systemPrompt, userPrompt, onChunk)
 	if err != nil {
 		return "", err
 	}
@@ -1101,29 +1326,39 @@ func PolishChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *con
 		return fmt.Errorf("没有启用的润色技能，请先在技能管理页启用")
 	}
 
+	projectDir := state.ProjectDir
+	if projectDir == "" {
+		projectDir = filepath.Dir(progressPath)
+	}
+	canonGuard := buildPolishCanonGuard(cfg, state, filepath.Dir(progressPath), ch.Content)
+	styleAnchor := ""
+	if anchorBlock := formatStyleAnchorBlock(projectDir, cfg.Language, 9000); anchorBlock != "" {
+		styleAnchor = anchorBlock + "\n\n"
+	}
 	var userPrompt string
 	if i18n.NormalizeLanguage(cfg.Language) == i18n.LangEN {
 		userPrompt = fmt.Sprintf(`Polish the chapter below according to the rules. Output the full revised chapter prose. Do not add chapter titles, numbers, "End of chapter", or any other meta or explanatory text.
 
 ## Polish rules
 
-%s
+%s%s
 
-## Chapter to polish
+%s## Chapter to polish
 
-%s`, skillsContent, ch.Content)
+%s`, skillsContent, canonGuard, styleAnchor, ch.Content)
 	} else {
 		userPrompt = fmt.Sprintf(`请根据以下规则对下面的章节正文进行去AI味处理，输出修改后的完整正文。不要添加章节标题、章节号、「本章完」等任何元信息或说明性文字。
 
 ## 润色规则
 
-%s
+%s%s
 
-## 待处理正文
+%s## 待处理正文
 
-%s`, skillsContent, ch.Content)
+%s`, skillsContent, canonGuard, styleAnchor, ch.Content)
 	}
 
+	userPrompt = appendProseOutputGuard(userPrompt, cfg.Language)
 	systemPrompt := i18n.SystemPromptFor(cfg.Language, "polish_editor")
 
 	onChunk := func(chunk string) {
@@ -1131,7 +1366,7 @@ func PolishChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *con
 	}
 
 	logger.StreamStart(chapterIdx)
-	result, err := llm.CallAPIStream(ctx, apiCfg, systemPrompt, userPrompt, onChunk)
+	result, err := llm.CallAPIStream(ctx, proseAPIConfig(apiCfg), systemPrompt, userPrompt, onChunk)
 	if err != nil {
 		return fmt.Errorf("润色失败: %w", err)
 	}
@@ -1146,6 +1381,66 @@ func PolishChapterAction(ctx context.Context, apiCfg *config.APIConfig, cfg *con
 	}
 
 	return nil
+}
+
+func appendRevisionAuthoritativeContext(userPrompt string, cfg *config.Config, state *Progress, matchText string) string {
+	if state == nil || state.ProjectDir == "" {
+		return userPrompt
+	}
+	if codexBlock := BuildCodexContext(state.ProjectDir, matchText, 12000); codexBlock != "" {
+		userPrompt += "\n\n" + codexBlock
+	}
+	if docsBlock := BuildPinnedDocsContext(state.ProjectDir, 16000); docsBlock != "" {
+		if cfg != nil && i18n.NormalizeLanguage(cfg.Language) == i18n.LangEN {
+			userPrompt += "\n\n[Authoritative reference docs (must obey during revision)]\n" + docsBlock
+		} else {
+			userPrompt += "\n\n【权威参考文档（修订时严格遵循）】\n" + docsBlock
+		}
+	}
+	lang := ""
+	if cfg != nil {
+		lang = cfg.Language
+	}
+	if anchorBlock := formatStyleAnchorBlock(state.ProjectDir, lang, 9000); anchorBlock != "" {
+		userPrompt += "\n\n" + anchorBlock
+	}
+	if cfg != nil {
+		skills := LoadAllSkills(cfg, state.ProjectDir)
+		if skillsContent := FormatSkillsContent(GetEnabledSkills(skills, cfg.SkillConfig)); skillsContent != "" {
+			userPrompt += "\n\n" + skillsContent
+		}
+	}
+	return appendProseOutputGuard(userPrompt, lang)
+}
+
+func appendProseOutputGuard(userPrompt, lang string) string {
+	if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+		return userPrompt + "\n\n[Final Output Requirement] The reference docs, constraints, and checklists above are internal rules only; never repeat or summarize them. Output ONLY pure chapter narrative prose with no headings, summaries, checklists, revision notes, or Markdown code fences. Stop immediately after the final story paragraph."
+	}
+	return userPrompt + "\n\n【最终输出要求】以上设定、参考文档与规则清单仅供写作时内部遵守，严禁复述或抄录。只输出本章纯小说正文，严禁在正文前后附带标题、摘要、红线总结、自检清单、写作优先级、修改说明或任何 Markdown 代码块。正文最后一段写完后立即停止输出。"
+}
+
+func buildPolishCanonGuard(cfg *config.Config, state *Progress, fallbackDir, content string) string {
+	projectDir := fallbackDir
+	if state != nil && state.ProjectDir != "" {
+		projectDir = state.ProjectDir
+	}
+	var sb strings.Builder
+	en := cfg != nil && i18n.NormalizeLanguage(cfg.Language) == i18n.LangEN
+	if state != nil && strings.TrimSpace(state.CorePrompt) != "" {
+		if en {
+			sb.WriteString("\n\n## Core Canon Constraints (Do NOT violate or alter proper nouns/rules during polish)\n")
+		} else {
+			sb.WriteString("\n\n## 核心设定红线（润色时严禁篡改专有名词、规则或禁用词约束）\n")
+		}
+		sb.WriteString(strings.TrimSpace(state.CorePrompt))
+	}
+	if projectDir != "" {
+		if codexBlock := BuildCodexContext(projectDir, content, 8000); codexBlock != "" {
+			sb.WriteString("\n\n" + codexBlock)
+		}
+	}
+	return sb.String()
 }
 
 // calcMemoryMaxTokens calculates the memory token budget based on total estimated word count.

@@ -25,9 +25,13 @@ type ChapterState struct {
 	// Blocks is the editable-block view of Content (one block per paragraph,
 	// stable IDs). Persisted in the chapter file, stripped from progress.json
 	// and /api/progress; ships with GET /api/chapters/{num}.
-	Blocks      []Block `json:"blocks,omitempty"`
-	NextBlockID int     `json:"next_block_id,omitempty"`
-	BlockSep    string  `json:"block_sep,omitempty"`
+	Blocks          []Block `json:"blocks,omitempty"`
+	NextBlockID     int     `json:"next_block_id,omitempty"`
+	BlockSep        string  `json:"block_sep,omitempty"`
+	FactCheckStatus string  `json:"fact_check_status,omitempty"` // passed | failed | ""
+	FactCheckIssues string  `json:"fact_check_issues,omitempty"`
+	FactCheckBasis  string  `json:"fact_check_basis,omitempty"`
+	FactCheckAt     string  `json:"fact_check_at,omitempty"`
 }
 
 type ForeshadowStatus string
@@ -112,6 +116,7 @@ type Arc struct {
 }
 
 type Progress struct {
+	ProjectDir                  string                   `json:"-"`
 	Phase                       string                   `json:"phase"`
 	Title                       string                   `json:"title"`
 	CorePrompt                  string                   `json:"core_prompt"`
@@ -152,6 +157,7 @@ func LoadProgress(path string) (*Progress, error) {
 	}
 
 	loadChapterContents(path, &p)
+	p.ProjectDir = filepath.Dir(path)
 	return &p, nil
 }
 

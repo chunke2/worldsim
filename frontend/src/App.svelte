@@ -4,10 +4,13 @@
   import { connectSSE } from './lib/sse.js';
   import { api } from './lib/api.js';
   import { onMount } from 'svelte';
+  import { theme, toggleTheme, applyTheme } from './lib/theme.js';
   import { t, uiLocale, setLocale } from './lib/i18n/index.js';
   import TaskTokenBadge from './components/TaskTokenBadge.svelte';
   import Projects from './pages/Projects.svelte';
   import Config from './pages/Config.svelte';
+  import Settings from './pages/Settings.svelte';
+  import Codex from './pages/Codex.svelte';
   import Outline from './pages/Outline.svelte';
   import Writing from './pages/Writing.svelte';
   import Relations from './pages/Relations.svelte';
@@ -15,6 +18,7 @@
   import Foreshadows from './pages/Foreshadows.svelte';
   import Memory from './pages/Memory.svelte';
   import TokenStats from './pages/TokenStats.svelte';
+  import Docs from './pages/Docs.svelte';
   import ChatPanel from './components/ChatPanel.svelte';
   import ConfirmModal from './components/ConfirmModal.svelte';
   import SeedNovelPanel from './components/SeedNovelPanel.svelte';
@@ -31,6 +35,7 @@
   $: $contextPage = $currentPage;
 
   onMount(async () => {
+    applyTheme($theme);
     connectSSE();
     // Fetch app version
     try {
@@ -147,6 +152,13 @@
     >
       {$uiLocale === 'en' ? $t('app.uiLang.en') : $t('app.uiLang.zh')}
     </button>
+    <button
+      class="btn btn-ghost btn-xs gap-1"
+      on:click={toggleTheme}
+      title={$theme === 'night' ? $t('app.theme.toLight') : $t('app.theme.toNight')}
+    >
+      {$theme === 'night' ? '☀️' : '🌙'} {$theme === 'night' ? $t('app.theme.day') : $t('app.theme.night')}
+    </button>
   </header>
 
   {#if !$currentProject}
@@ -160,13 +172,17 @@
       <nav class="flex flex-col w-44 shrink-0 bg-base-200 border-r border-base-content/10 py-3 px-2 gap-0.5">
         {#each [
           ['config', '⚙️', 'nav.config'],
+          ['settings', '📚', 'nav.settings'],
+          ['glossary', '📖', 'nav.glossary'],
+          ['power', '⚔️', 'nav.power'],
           ['outline', '📝', 'nav.outline'],
           ['writing', '✍️', 'nav.writing'],
           ['foreshadows', '🔗', 'nav.foreshadows'],
           ['memory', '🧠', 'nav.memory'],
           ['relations', '🕸️', 'nav.relations'],
           ['skills', '🧩', 'nav.skills'],
-          ['stats', '📊', 'nav.stats']
+          ['stats', '📊', 'nav.stats'],
+          ['docs', '📁', 'nav.docs']
         ] as [page, icon, labelKey]}
           <button
             class="btn btn-sm justify-start w-full gap-2 px-3 text-sm {$currentPage === page ? 'btn-primary font-medium' : 'btn-ghost'}"
@@ -181,6 +197,12 @@
       <main class="flex-1 min-w-0 overflow-y-auto p-4 border-r border-base-content/10">
         {#if $currentPage === 'config'}
           <Config {sendToChat} />
+        {:else if $currentPage === 'settings'}
+          <Settings {sendToChat} />
+        {:else if $currentPage === 'glossary'}
+          <Codex mode="glossary" />
+        {:else if $currentPage === 'power'}
+          <Codex mode="power" />
         {:else if $currentPage === 'outline'}
           <Outline {sendToChat} />
         {:else if $currentPage === 'writing'}
@@ -195,6 +217,8 @@
           <Skills />
         {:else if $currentPage === 'stats'}
           <TokenStats />
+        {:else if $currentPage === 'docs'}
+          <Docs {sendToChat} />
         {/if}
       </main>
 

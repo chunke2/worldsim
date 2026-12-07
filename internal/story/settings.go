@@ -37,6 +37,19 @@ type Organization struct {
 	Members     []string `json:"members,omitempty"`
 }
 
+type Scene struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Tier     string `json:"tier,omitempty"`
+	ArcRef   string `json:"arc_ref,omitempty"`
+	Scale    string `json:"scale,omitempty"`
+	Rules    string `json:"rules,omitempty"`
+	Entities string `json:"entities,omitempty"`
+	Rewards  string `json:"rewards,omitempty"`
+	Tags     string `json:"tags,omitempty"`
+	Notes    string `json:"notes,omitempty"`
+}
+
 type Relation struct {
 	ID         string `json:"id"`
 	SourceID   string `json:"source_id"`
@@ -50,6 +63,7 @@ type ProjectSettings struct {
 	Characters    []Character      `json:"characters"`
 	Worldview     []WorldviewEntry `json:"worldview"`
 	Organizations []Organization   `json:"organizations"`
+	Scenes        []Scene          `json:"scenes,omitempty"`
 	Relations     []Relation       `json:"relations"`
 }
 
@@ -102,6 +116,9 @@ func (ps *ProjectSettings) allIDs() []string {
 	for _, o := range ps.Organizations {
 		ids = append(ids, o.ID)
 	}
+	for _, s := range ps.Scenes {
+		ids = append(ids, s.ID)
+	}
 	for _, r := range ps.Relations {
 		ids = append(ids, r.ID)
 	}
@@ -118,6 +135,10 @@ func (ps *ProjectSettings) NextWorldviewID() string {
 
 func (ps *ProjectSettings) NextOrganizationID() string {
 	return nextID("o", ps.allIDs())
+}
+
+func (ps *ProjectSettings) NextSceneID() string {
+	return nextID("s", ps.allIDs())
 }
 
 func (ps *ProjectSettings) NextRelationID() string {

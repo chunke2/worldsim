@@ -1,6 +1,6 @@
 <script>
   import { onMount, afterUpdate } from 'svelte';
-  import { api } from '../lib/api.js';
+  import { api, apiUpload } from '../lib/api.js';
   import { renderMarkdown } from '../lib/markdown.js';
   import { chatSessions, currentChatSession, addToast, showConfirm, taskRunning, lastFailedTask, logEntries, currentTaskName } from '../lib/stores.js';
   import { t, uiLocale, formatToolResult } from '../lib/i18n/index.js';
@@ -11,8 +11,79 @@
   let chatInput = '';
   let messagesContainer;
   let inputEl;
+  let fileInputEl;
+  let attachedFiles = []; // { name, size, text }
+  let uploadingFile = false;
+  let dragOver = false;
   let showSessionList = false;
   let autoScroll = true;
+
+  const MAX_FILE_CHARS = 60000;
+  const TEXT_EXTS = new Set(['.txt', '.md', '.markdown', '.json', '.csv', '.yaml', '.yml', '.xml', '.html', '.htm', '.log', '.ini', '.toml']);
+
+  function getExt(name) {
+    const idx = name.lastIndexOf('.');
+    return idx >= 0 ? name.slice(idx).toLowerCase() : '';
+  }
+
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  async function processFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    uploadingFile = true;
+    try {
+      for (const file of Array.from(fileList)) {
+        if (file.size > 8 * 1024 * 1024) {
+          addToast(`${file.name} 超过 8MB 限制，已跳过`, 'error');
+          continue;
+        }
+        const ext = getExt(file.name);
+        let text = '';
+        if (TEXT_EXTS.has(ext) || file.type.startsWith('text/')) {
+          text = (await file.text()).replace(/^\uFEFF/, '').trim();
+        } else {
+          const fd = new FormData();
+          fd.append('file', file);
+          const data = await apiUpload('/api/chat/extract-file', fd);
+          text = (data.text || '').trim();
+        }
+        if (!text) {
+          addToast(`${file.name} 内容为空`, 'error');
+          continue;
+        }
+        if (text.length > MAX_FILE_CHARS) {
+          text = text.slice(0, MAX_FILE_CHARS) + '\n\n[...内容过长已截断，仅保留前 60000 字符...]';
+        }
+        if (attachedFiles.some(f => f.name === file.name)) {
+          attachedFiles = attachedFiles.map(f => f.name === file.name ? { name: file.name, size: file.size, text } : f);
+        } else {
+          attachedFiles = [...attachedFiles, { name: file.name, size: file.size, text }];
+        }
+      }
+    } catch (e) {
+      addToast(e.message || '读取文件失败', 'error');
+    } finally {
+      uploadingFile = false;
+      if (fileInputEl) fileInputEl.value = '';
+    }
+  }
+
+  function removeAttachedFile(name) {
+    attachedFiles = attachedFiles.filter(f => f.name !== name);
+  }
+
+  function handleDrop(e) {
+    e.preventDefault();
+    dragOver = false;
+    if ($taskRunning || uploadingFile) return;
+    if (e.dataTransfer?.files?.length) {
+      processFiles(e.dataTransfer.files);
+    }
+  }
 
   $: sessions = ($chatSessions?.sessions || []);
   $: msgs = ($currentChatSession?.messages || []);
@@ -33,9 +104,36 @@
     return formatToolResult(msg, key, args, $uiLocale);
   }
   function fmtArgs(args) {
-    const s = typeof args === 'string' ? args : JSON.stringify(args);
-    if (!s || s === '{}' || s === 'null') return '';
-    return s.length > 300 ? s.slice(0, 300) + '...' : s;
+    if (!args) return '';
+    if (typeof args === 'string') {
+      const s = args.trim();
+      if (!s || s === '{}' || s === 'null') return '';
+      try {
+        return JSON.stringify(JSON.parse(s), null, 2);
+      } catch {
+        return s.length > 500 ? s.slice(0, 500) + '...' : s;
+      }
+    }
+    const keys = Object.keys(args);
+    if (keys.length === 0) return '';
+    return JSON.stringify(args, null, 2);
+  }
+  function summarizeArgs(args) {
+    let obj = args;
+    if (typeof args === 'string') {
+      try { obj = JSON.parse(args); } catch { return ''; }
+    }
+    if (!obj || typeof obj !== 'object') return '';
+    const parts = [];
+    if (obj.name) parts.push(String(obj.name));
+    else if (obj.title) parts.push(String(obj.title));
+    if (obj.num != null) parts.push(`第${obj.num}章`);
+    if (obj.category) parts.push(`[${obj.category}]`);
+    if (obj.feedback) {
+      const fb = String(obj.feedback);
+      parts.push(fb.length > 24 ? fb.slice(0, 24) + '...' : fb);
+    }
+    return parts.join(' · ');
   }
   function fmtTime(ts) {
     if (!ts) return '';
@@ -72,20 +170,37 @@
   function parseContentSegments(text) {
     if (!text) return [{ type: 'text', content: '' }];
     const segments = [];
-    const regex = /<tool_call>([\s\S]*?)<\/tool_call>|<tool_call>([\s\S]*)/g;
+    const regex = /<tool_call>([\s\S]*?)<\/tool_call>|<tool_call>([\s\S]*)|<\s*[|｜\s]+DSML[|｜\s]+(?:function_)?calls\b[^>]*>([\s\S]*?)(?:<\/\s*[|｜\s]+DSML[|｜\s]+(?:function_)?calls\s*>|<\/tool_call>)|<\s*[|｜\s]+DSML[|｜\s]+(?:function_)?calls\b[^>]*>([\s\S]*)|<\s*[|｜\s]+DSML[|｜\s]+invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)(?:<\/\s*[|｜\s]+DSML[|｜\s]+invoke\s*>|<\/tool_call>|$)/gi;
     let lastIdx = 0;
     let match;
     while ((match = regex.exec(text)) !== null) {
       if (match.index > lastIdx) {
         segments.push({ type: 'text', content: text.slice(lastIdx, match.index) });
       }
-      const jsonStr = (match[1] || match[2] || '').trim();
-      try {
-        const tc = JSON.parse(jsonStr);
-        segments.push({ type: 'tool_call', name: tc.name || tc.tool || $t('chat.tool.unknown'), args: tc.arguments || tc.args || {} });
-      } catch {
-        // 未闭合/不完整的 tool_call（流式中途），按工具调用占位显示
-        segments.push({ type: 'tool_call', name: $t('chat.tool.preparing'), args: '' });
+      if (match[1] !== undefined || match[2] !== undefined) {
+        const jsonStr = (match[1] || match[2] || '').trim();
+        try {
+          const tc = JSON.parse(jsonStr);
+          segments.push({ type: 'tool_call', name: tc.name || tc.tool || $t('chat.tool.unknown'), args: tc.arguments || tc.args || {} });
+        } catch {
+          segments.push({ type: 'tool_call', name: $t('chat.tool.preparing'), args: '' });
+        }
+      } else {
+        const dsmlBody = match[3] ?? match[4] ?? match[6] ?? '';
+        const directName = match[5];
+        const invokeMatch = directName
+          ? [null, directName]
+          : dsmlBody.match(/invoke\s+name="([^"]+)"/i);
+        const toolName = invokeMatch ? invokeMatch[1] : $t('chat.tool.preparing');
+        const argsObj = {};
+        const paramRe = /parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)(?:<\/\s*[|｜]\s*DSML|$)/gi;
+        let pm;
+        while ((pm = paramRe.exec(dsmlBody)) !== null) {
+          const k = pm[1].trim();
+          const v = pm[2].trim();
+          if (k && k !== 'arguments') argsObj[k] = v;
+        }
+        segments.push({ type: 'tool_call', name: toolName, args: argsObj });
       }
       lastIdx = match.index + match[0].length;
     }
@@ -168,9 +283,19 @@
   async function sendMessage() {
     if ($taskRunning) { addToast($t('chat.toast.taskRunning'), 'error'); return; }
     if (!$currentChatSession) { addToast($t('chat.toast.needSession'), 'error'); return; }
-    const msg = chatInput.trim();
-    if (!msg) return;
+    const rawInput = chatInput.trim();
+    if (!rawInput && attachedFiles.length === 0) return;
+
+    let msg = rawInput;
+    if (attachedFiles.length > 0) {
+      const filesBlock = attachedFiles
+        .map(f => `【附件：${f.name}】\n\`\`\`\n${f.text}\n\`\`\``)
+        .join('\n\n');
+      msg = rawInput ? `${rawInput}\n\n${filesBlock}` : `请阅读以下上传的文件内容：\n\n${filesBlock}`;
+    }
+
     chatInput = '';
+    attachedFiles = [];
     if (inputEl) inputEl.style.height = 'auto';
     autoScroll = true;
 
@@ -339,10 +464,19 @@
           {#if m.tool_calls?.length > 0}
             {#each m.tool_calls as tc}
               <div class="chat chat-start">
-                <div class="chat-bubble text-xs font-mono max-w-[85%] {dangerTools.has(tc.name) ? 'bg-error/15 border border-error/30' : 'bg-base-300'}">
-                  <div class="{dangerTools.has(tc.name) ? 'text-error' : 'text-warning'} font-semibold mb-0.5">🔧 {toolLabel(tc.name)}</div>
+                <div class="chat-bubble py-1.5 px-3 text-xs max-w-[85%] {dangerTools.has(tc.name) ? 'bg-error/15 border border-error/30' : 'bg-base-300/80'}">
                   {#if fmtArgs(tc.arguments)}
-                    <div class="text-base-content/50 break-all">{fmtArgs(tc.arguments)}</div>
+                    <details>
+                      <summary class="cursor-pointer select-none flex items-center gap-1.5 {dangerTools.has(tc.name) ? 'text-error' : 'text-warning'} font-medium">
+                        <span>🔧 {toolLabel(tc.name)}</span>
+                        {#if summarizeArgs(tc.arguments)}
+                          <span class="text-base-content/60 font-normal truncate max-w-[200px]">· {summarizeArgs(tc.arguments)}</span>
+                        {/if}
+                      </summary>
+                      <pre class="text-[11px] font-mono text-base-content/60 break-all whitespace-pre-wrap mt-1.5 max-h-36 overflow-y-auto">{fmtArgs(tc.arguments)}</pre>
+                    </details>
+                  {:else}
+                    <div class="{dangerTools.has(tc.name) ? 'text-error' : 'text-warning'} font-medium">🔧 {toolLabel(tc.name)}</div>
                   {/if}
                 </div>
               </div>
@@ -361,10 +495,19 @@
                 {#if seg.type === 'tool_call'}
                   {#if !m.tool_calls?.length}
                     <div class="chat chat-start">
-                      <div class="chat-bubble bg-base-300 text-xs font-mono max-w-[85%]">
-                        <div class="text-warning font-semibold mb-0.5">🔧 {toolLabel(seg.name)}</div>
+                      <div class="chat-bubble py-1.5 px-3 bg-base-300/80 text-xs max-w-[85%]">
                         {#if fmtArgs(seg.args)}
-                          <div class="text-base-content/50 break-all">{fmtArgs(seg.args)}</div>
+                          <details>
+                            <summary class="cursor-pointer select-none flex items-center gap-1.5 text-warning font-medium">
+                              <span>🔧 {toolLabel(seg.name)}</span>
+                              {#if summarizeArgs(seg.args)}
+                                <span class="text-base-content/60 font-normal truncate max-w-[200px]">· {summarizeArgs(seg.args)}</span>
+                              {/if}
+                            </summary>
+                            <pre class="text-[11px] font-mono text-base-content/60 break-all whitespace-pre-wrap mt-1.5 max-h-36 overflow-y-auto">{fmtArgs(seg.args)}</pre>
+                          </details>
+                        {:else}
+                          <div class="text-warning font-medium">🔧 {toolLabel(seg.name)}</div>
                         {/if}
                       </div>
                     </div>
@@ -391,14 +534,21 @@
 
       {#each pendingTools as tc}
         <div class="chat chat-start">
-          <div class="chat-bubble text-xs font-mono max-w-[85%] {dangerTools.has(tc.name) ? 'bg-error/15 border border-error/30' : 'bg-base-300'}">
+          <div class="chat-bubble py-1.5 px-3 text-xs max-w-[85%] {dangerTools.has(tc.name) ? 'bg-error/15 border border-error/30' : 'bg-base-300/80'}">
             {#if tc.status === 'running'}
-              <div class="text-warning font-semibold mb-0.5">🔧 {toolLabel(tc.name)}</div>
-              <div class="text-warning animate-pulse">{$t('chat.tool.running')}</div>
+              <div class="text-warning font-medium flex items-center gap-1.5">
+                <span class="loading loading-spinner loading-xs"></span>
+                <span>🔧 {toolLabel(tc.name)}</span>
+                <span class="text-base-content/50 font-normal">{$t('chat.tool.running')}</span>
+              </div>
             {:else}
-              <div class="text-success font-semibold mb-0.5">✅ {toolLabel(tc.name)}</div>
               {#if tc.result}
-                <div class="text-base-content/50 break-all max-h-20 overflow-y-auto">{tc.result ? (tc.result.length > 200 ? tc.result.slice(0, 200) + '...' : tc.result) : ''}</div>
+                <details>
+                  <summary class="cursor-pointer select-none text-success font-medium">✅ {toolLabel(tc.name)}</summary>
+                  <div class="text-[11px] font-mono text-base-content/60 break-all whitespace-pre-wrap mt-1 max-h-24 overflow-y-auto">{tc.result}</div>
+                </details>
+              {:else}
+                <div class="text-success font-medium">✅ {toolLabel(tc.name)}</div>
               {/if}
             {/if}
           </div>
@@ -409,11 +559,14 @@
         {#each parseContentSegments(streamingText) as seg}
           {#if seg.type === 'tool_call'}
             <div class="chat chat-start">
-              <div class="chat-bubble bg-base-300 text-xs font-mono max-w-[85%]">
-                <div class="text-warning font-semibold mb-0.5">🔧 {toolLabel(seg.name)}</div>
-                {#if fmtArgs(seg.args)}
-                  <div class="text-base-content/50 break-all">{fmtArgs(seg.args)}</div>
-                {/if}
+              <div class="chat-bubble py-1.5 px-3 bg-base-300/80 text-xs max-w-[85%]">
+                <div class="text-warning font-medium flex items-center gap-1.5">
+                  <span class="loading loading-dots loading-xs"></span>
+                  <span>🔧 {toolLabel(seg.name)}</span>
+                  {#if summarizeArgs(seg.args)}
+                    <span class="text-base-content/60 font-normal truncate max-w-[200px]">· {summarizeArgs(seg.args)}</span>
+                  {/if}
+                </div>
               </div>
             </div>
           {:else if seg.content.trim()}
@@ -438,17 +591,56 @@
 
   <!-- 输入区 -->
   {#if $currentChatSession}
-    <div class="border-t border-base-content/10 p-2 flex gap-2 items-end shrink-0">
-      <textarea
-        bind:this={inputEl}
-        class="textarea textarea-sm flex-1 min-h-[38px] max-h-[120px] resize-none text-base leading-relaxed"
-        bind:value={chatInput}
-        placeholder={$taskRunning ? $t('chat.input.placeholderBusy') : $t('chat.input.placeholder')}
-        on:keydown={handleKeydown}
-        on:input={autoGrow}
-        disabled={$taskRunning}
-      ></textarea>
-      <button class="btn btn-primary btn-sm" on:click={sendMessage} disabled={$taskRunning || !chatInput.trim()}>{$t('chat.input.send')}</button>
+    <!-- svelte-ignore a11y-no-static-element-interactions -->
+    <div
+      class="border-t border-base-content/10 p-2 space-y-1.5 shrink-0 transition-colors {dragOver ? 'bg-primary/10 border-primary' : ''}"
+      on:dragover={(e) => { e.preventDefault(); dragOver = true; }}
+      on:dragleave={() => { dragOver = false; }}
+      on:drop={handleDrop}
+    >
+      {#if attachedFiles.length > 0}
+        <div class="flex flex-wrap gap-1.5">
+          {#each attachedFiles as f (f.name)}
+            <span class="badge badge-sm badge-outline gap-1 max-w-full">
+              <span class="truncate max-w-[180px]" title={f.name}>📄 {f.name} ({formatSize(f.size)})</span>
+              <button type="button" class="hover:text-error cursor-pointer" on:click={() => removeAttachedFile(f.name)} disabled={$taskRunning}>✕</button>
+            </span>
+          {/each}
+        </div>
+      {/if}
+      <div class="flex gap-2 items-end">
+        <input
+          bind:this={fileInputEl}
+          type="file"
+          class="hidden"
+          multiple
+          accept=".txt,.md,.markdown,.json,.csv,.yaml,.yml,.xml,.html,.htm,.log,.ini,.toml,.docx"
+          on:change={(e) => processFiles(e.currentTarget.files)}
+        />
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm px-2 shrink-0"
+          title="上传文件（支持 txt / md / json / csv / yaml / docx，也可直接拖拽文件到此处）"
+          on:click={() => fileInputEl?.click()}
+          disabled={$taskRunning || uploadingFile}
+        >
+          {#if uploadingFile}
+            <span class="loading loading-spinner loading-xs"></span>
+          {:else}
+            📎
+          {/if}
+        </button>
+        <textarea
+          bind:this={inputEl}
+          class="textarea textarea-sm flex-1 min-h-[38px] max-h-[120px] resize-none text-base leading-relaxed"
+          bind:value={chatInput}
+          placeholder={$taskRunning ? $t('chat.input.placeholderBusy') : ($t('chat.input.placeholder') + '（可点 📎 或拖拽上传文件）')}
+          on:keydown={handleKeydown}
+          on:input={autoGrow}
+          disabled={$taskRunning}
+        ></textarea>
+        <button class="btn btn-primary btn-sm" on:click={sendMessage} disabled={$taskRunning || uploadingFile || (!chatInput.trim() && attachedFiles.length === 0)}>{$t('chat.input.send')}</button>
+      </div>
     </div>
   {/if}
 </div>

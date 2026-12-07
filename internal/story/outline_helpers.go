@@ -133,6 +133,22 @@ func finalizeOutlinePrompt(template, rendered string, cfg *config.Config, settin
 	return rendered
 }
 
+func appendOutlineAuthoritativeContext(prompt, projectDir string, settings *ProjectSettings, lang string) string {
+	if coreRules, _ := formatCoreRulesForFactCheck(settings, lang); coreRules != "" {
+		prompt += "\n\n" + coreRules
+	}
+	if projectDir != "" {
+		if docsBlock := BuildPinnedDocsContext(projectDir, 16000); docsBlock != "" {
+			if i18n.NormalizeLanguage(lang) == i18n.LangEN {
+				prompt += "\n\n[Authoritative reference docs (must obey when outlining)]\n" + docsBlock
+			} else {
+				prompt += "\n\n【权威参考文档（编排大纲时严格遵循）】\n" + docsBlock
+			}
+		}
+	}
+	return prompt
+}
+
 func formatShortOutlineRetryFeedback(shortNums []int, minLen int, lang string) string {
 	nums := make([]string, len(shortNums))
 	for i, n := range shortNums {

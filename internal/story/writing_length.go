@@ -179,12 +179,14 @@ Output ONLY the full revised chapter prose.
 		}
 	}
 
+	userPrompt = appendProseOutputGuard(userPrompt, lang)
 	systemPrompt := i18n.SystemPromptFor(lang, "author_default")
+	proseCfg := proseAPIConfig(apiCfg)
 	var raw string
 	if logger != nil {
-		raw = llm.CallAPIWithRetryLog(ctx, apiCfg, systemPrompt, userPrompt, logger)
+		raw = llm.CallAPIWithRetryLog(ctx, proseCfg, systemPrompt, userPrompt, logger)
 	} else {
-		raw = llm.CallAPIWithRetry(ctx, apiCfg, systemPrompt, userPrompt)
+		raw = llm.CallAPIWithRetry(ctx, proseCfg, systemPrompt, userPrompt)
 	}
 	if raw == "" {
 		return "", fmt.Errorf("章节字数调整 API 调用失败或被取消")

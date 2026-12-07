@@ -53,6 +53,11 @@ func NewStore(dir string) *Store {
 	return &Store{dir: dir}
 }
 
+// ExtractText extracts plain text from supported text or .docx file bytes.
+func ExtractText(name string, data []byte) (string, bool) {
+	return extractText(name, data)
+}
+
 // extractText 从文件内容提取纯文本；二进制/不支持格式或空文本返回 ("", false)。
 func extractText(name string, data []byte) (string, bool) {
 	ext := strings.ToLower(filepath.Ext(name))

@@ -26,3 +26,22 @@ export async function api(method, url, body) {
   }
   return data;
 }
+
+export async function apiUpload(url, formData) {
+  const locale = getLocale();
+  const path = url.startsWith('/api') ? url.slice(4) : url;
+  const r = await fetch(PREFIX + path, {
+    method: 'POST',
+    headers: {
+      'X-UI-Locale': locale,
+      'Accept-Language': locale === 'en' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9',
+    },
+    body: formData,
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    const raw = data.error || 'Upload failed';
+    throw new Error(translateServerMessage(raw, locale));
+  }
+  return data;
+}

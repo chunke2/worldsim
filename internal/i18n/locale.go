@@ -271,6 +271,14 @@ var errorCatalog = map[string]map[string]string{
 		LangZH: "组织不存在",
 		LangEN: "Organization not found",
 	},
+	"scene_name_empty": {
+		LangZH: "副本/场景名称不能为空",
+		LangEN: "Scene/domain name cannot be empty",
+	},
+	"scene_not_found": {
+		LangZH: "未找到指定副本/场景",
+		LangEN: "Scene/domain not found",
+	},
 	"relation_endpoints_empty": {
 		LangZH: "源和目标不能为空",
 		LangEN: "Source and target are required",

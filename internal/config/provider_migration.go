@@ -84,6 +84,38 @@ func mergePrivatePatch(c *APIConfig, fields map[string]json.RawMessage) error {
 		}
 		delete(fields, "providers")
 	}
+	if rawNovel, ok := fields["novel"]; ok && strings.TrimSpace(string(rawNovel)) != "null" {
+		var nfields map[string]json.RawMessage
+		if err := json.Unmarshal(rawNovel, &nfields); err != nil || nfields == nil {
+			return fmt.Errorf("novel configuration must be an object")
+		}
+		existingNovelKey := ""
+		existingNovelURL := ""
+		if c.Novel != nil {
+			existingNovelKey = c.Novel.APIKey
+			existingNovelURL = c.Novel.BaseURL
+		}
+		explicitNovelKey := credentialExplicit(nfields)
+		if err := preserveCredential(nfields, existingNovelKey); err != nil {
+			return err
+		}
+		if rawURL, ok := nfields["base_url"]; ok && existingNovelKey != "" {
+			var next string
+			if err := json.Unmarshal(rawURL, &next); err != nil {
+				return fmt.Errorf("invalid novel base URL")
+			}
+			if next != existingNovelURL && !explicitNovelKey {
+				return fmt.Errorf("changing the novel API address requires a new key or clear_api_key=true")
+			}
+		}
+		delete(nfields, "has_api_key")
+		delete(nfields, "clear_api_key")
+		encodedNovel, err := json.Marshal(nfields)
+		if err != nil {
+			return err
+		}
+		fields["novel"] = encodedNovel
+	}
 	delete(fields, "has_api_key")
 	data, err := json.Marshal(fields)
 	if err != nil {
@@ -147,7 +179,21 @@ func PublicAPIConfig(c *APIConfig) map[string]any {
 		"models":                append([]string{}, c.Models...),
 	}
 	if c.Novel != nil {
-		view["novel"] = map[string]any{"model": c.Novel.Model, "max_tokens": c.Novel.MaxTokens, "http_timeout_seconds": c.Novel.HTTPTimeoutSeconds}
+		novelView := map[string]any{
+			"model":                 c.Novel.Model,
+			"max_tokens":            c.Novel.MaxTokens,
+			"http_timeout_seconds":  c.Novel.HTTPTimeoutSeconds,
+			"base_url":              c.Novel.BaseURL,
+			"has_api_key":           c.Novel.APIKey != "",
+			"context_budget_tokens": c.Novel.ContextBudgetTokens,
+		}
+		if c.Novel.URLStrict != nil {
+			novelView["url_strict"] = *c.Novel.URLStrict
+		}
+		if c.Novel.Temperature != nil {
+			novelView["temperature"] = *c.Novel.Temperature
+		}
+		view["novel"] = novelView
 	}
 	return view
 }

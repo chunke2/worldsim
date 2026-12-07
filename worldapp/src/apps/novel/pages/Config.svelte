@@ -1,44 +1,121 @@
 <script>
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
-  import { apiConfig, config, progress, settings, editingCharID, editingWvID, wvFilter, addToast, showConfirm, taskRunning, apiTestResult } from '../lib/stores.js';
+  import { apiConfig, config, progress, addToast, showConfirm, taskRunning, apiTestResult } from '../lib/stores.js';
+  import { navigate } from '../lib/router.js';
   import { t } from '../lib/i18n/index.js';
   import { resolveChatCompletionsURL } from '../lib/apiUrl.js';
   import ConfigChangePanel from '../components/ConfigChangePanel.svelte';
 
-  export let sendToChat = async () => {};
-
-  function stripNameMarks(name) {
-    return (name.startsWith('「') && name.endsWith('」')) ? name.slice(1, -1) : name;
-  }
-
-  let showCharForm = false;
-  let showWvForm = false;
-  let charCollapse = false;
-  let wvCollapse = false;
-
-  let charName = '', charAge = '', charAppearance = '', charPersonality = '', charBackground = '', charMotivation = '', charAbilities = '', charNotes = '';
-  let wvName = '', wvCategory = 'other', wvDescription = '', wvTags = '';
-
-  // 组织管理
-  let showOrgForm = false, orgCollapse = false;
-  let orgName = '', orgType = '', orgDescription = '';
-  let orgMembers = [];
-  let editingOrgID = null;
-
-  // 关系管理
-  let showRelForm = false, relCollapse = false;
-  let relSource = '', relTarget = '', relLabel = '';
-  let editingRelID = null;
+  export const sendToChat = async () => {};
 
   $: cfgBase = $apiConfig?.base_url || '';
   $: cfgModel = $apiConfig?.model || '';
   $: cfgKey = $apiConfig?.has_api_key ? '••••••••' : '';
   $: cfgTimeout = $apiConfig?.http_timeout_seconds || 300;
 
-  let localApiCfg = { base_url: '', url_strict: false, model: '', api_key: '', http_timeout_seconds: 300, max_tokens: 0, context_budget_tokens: 900000 };
+  let localApiCfg = { base_url: '', url_strict: false, model: '', api_key: '', http_timeout_seconds: 300, max_tokens: 16384, context_budget_tokens: 128000 };
+  let localNovelCfg = { base_url: '', url_strict: true, model: '', api_key: '', max_tokens: 8192, http_timeout_seconds: 300, context_budget_tokens: 22000, temperature: 0.9 };
+  let novelEnabled = false;
   let localStoryCfg = { type: '', title: '', chapter_count: 30, target_words_per_chapter: 2500, writing_style: '', writing_pov: '', story_synopsis: '' };
   let testingApi = false;
+  let testingNovel = false;
+  let novelTestResult = null;
+
+  const API_PROVIDER_PRESETS = [
+    {
+      id: 'deepseek',
+      label: 'DeepSeek 官方 (api.deepseek.com)',
+      base_url: 'https://api.deepseek.com',
+      url_strict: false,
+      timeout: 300,
+      hint: '支持自动前缀缓存（命中约 1 折），欧洲 11:00 后为低谷半价时段。',
+      models: [
+        { id: 'deepseek-flash', label: 'deepseek-flash（推荐主力：高速且支持思考切换）', max_tokens: 16384, budget: 128000 },
+        { id: 'deepseek-v4-pro', label: 'deepseek-v4-pro（旗舰推理：大纲/精修）', max_tokens: 32000, budget: 128000 },
+        { id: 'deepseek-chat', label: 'deepseek-chat（兼容旧版别名）', max_tokens: 8192, budget: 64000 },
+        { id: 'deepseek-reasoner', label: 'deepseek-reasoner（兼容旧版推理别名）', max_tokens: 32000, budget: 64000 },
+      ],
+    },
+    {
+      id: 'gemini',
+      label: 'Google Gemini 官方 (OpenAI 兼容接口)',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      url_strict: true,
+      timeout: 300,
+      hint: '已自动开启严格 URL 模式；欧洲可直连（国内需在 api.json 配 proxy_url）。',
+      models: [
+        { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite（轻量高频，免费层 500 RPD）', max_tokens: 16384, budget: 900000 },
+        { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen（通用主力，1M 上下文）', max_tokens: 32768, budget: 900000 },
+        { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（快速均衡）', max_tokens: 32768, budget: 900000 },
+        { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview（旗舰推理，需付费层）', max_tokens: 32768, budget: 900000 },
+        { id: 'gemini-4-neon', label: 'gemini-4-neon（旗舰新模型，需付费层）', max_tokens: 32768, budget: 900000 },
+      ],
+    },
+    {
+      id: 'openai',
+      label: 'OpenAI 官方 (api.openai.com/v1)',
+      base_url: 'https://api.openai.com/v1',
+      url_strict: false,
+      timeout: 300,
+      hint: '标准 OpenAI 官方接口。',
+      models: [
+        { id: 'gpt-4o', label: 'gpt-4o（通用均衡）', max_tokens: 16384, budget: 128000 },
+        { id: 'gpt-4o-mini', label: 'gpt-4o-mini（轻量快速）', max_tokens: 16384, budget: 128000 },
+      ],
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter 聚合中转 (openrouter.ai)',
+      base_url: 'https://openrouter.ai/api/v1',
+      url_strict: false,
+      timeout: 300,
+      hint: '可在一个 Key 下调用多厂模型，模型名需带厂商前缀。',
+      models: [
+        { id: 'deepseek/deepseek-chat', label: 'deepseek/deepseek-chat', max_tokens: 16384, budget: 128000 },
+        { id: 'google/gemini-2.5-flash', label: 'google/gemini-2.5-flash', max_tokens: 32768, budget: 900000 },
+        { id: 'anthropic/claude-sonnet-4', label: 'anthropic/claude-sonnet-4', max_tokens: 16384, budget: 200000 },
+      ],
+    },
+  ];
+
+  $: matchedPreset = API_PROVIDER_PRESETS.find(
+    p => (localApiCfg.base_url || '').trim().replace(/\/+$/, '') === p.base_url
+  ) || null;
+  $: selectedPresetId = matchedPreset ? matchedPreset.id : 'custom';
+  $: presetModels = matchedPreset ? matchedPreset.models : [];
+  $: matchedModelMeta = presetModels.find(m => m.id === (localApiCfg.model || '').trim()) || null;
+  $: recommendedMaxTokens = matchedModelMeta ? matchedModelMeta.max_tokens : 16384;
+  $: recommendedBudget = matchedModelMeta ? matchedModelMeta.budget : 128000;
+
+  function applyProviderPreset(presetId) {
+    const preset = API_PROVIDER_PRESETS.find(p => p.id === presetId);
+    if (!preset) return;
+    const firstModel = preset.models[0];
+    localApiCfg = {
+      ...localApiCfg,
+      base_url: preset.base_url,
+      url_strict: preset.url_strict,
+      http_timeout_seconds: preset.timeout,
+      model: firstModel ? firstModel.id : localApiCfg.model,
+      max_tokens: firstModel ? firstModel.max_tokens : 16384,
+      context_budget_tokens: firstModel ? firstModel.budget : 128000,
+    };
+  }
+
+  function applyPresetModel(modelId) {
+    const meta = presetModels.find(m => m.id === modelId);
+    if (!meta) {
+      localApiCfg = { ...localApiCfg, model: modelId };
+      return;
+    }
+    localApiCfg = {
+      ...localApiCfg,
+      model: meta.id,
+      max_tokens: meta.max_tokens,
+      context_budget_tokens: meta.budget,
+    };
+  }
 
   $: resolvedChatURL = resolveChatCompletionsURL(localApiCfg.base_url, !!localApiCfg.url_strict);
 
@@ -51,7 +128,20 @@
       localApiCfg = {
         base_url: '', url_strict: false, model: '', api_key: '', http_timeout_seconds: 300, max_tokens: 0, context_budget_tokens: 900000,
         ...$apiConfig,
+        api_key: '',
         url_strict: !!$apiConfig.url_strict,
+      };
+      const nc = $apiConfig.novel || {};
+      novelEnabled = Boolean(nc.base_url || nc.model);
+      localNovelCfg = {
+        base_url: nc.base_url || '',
+        url_strict: nc.url_strict !== undefined ? !!nc.url_strict : true,
+        model: nc.model || '',
+        api_key: '',
+        max_tokens: nc.max_tokens || 8192,
+        http_timeout_seconds: nc.http_timeout_seconds || 300,
+        context_budget_tokens: nc.context_budget_tokens || 22000,
+        temperature: nc.temperature !== undefined && nc.temperature !== null ? nc.temperature : 0.9,
       };
       apiCfgSnapshot = snap;
     }
@@ -65,55 +155,58 @@
   }
 
   $: hasAccepted = $progress?.chapters?.some(c => c.status === 'accepted') || false;
+  $: savedNovelActive = Boolean($apiConfig?.novel?.base_url || $apiConfig?.novel?.model);
+  $: resolvedNovelChatURL = resolveChatCompletionsURL(localNovelCfg.base_url, !!localNovelCfg.url_strict);
 
-  $: chars = ($settings?.characters || []);
-  $: allWvs = ($settings?.worldview || []);
-  $: filteredWvs = $wvFilter === 'all' ? allWvs : allWvs.filter(w => w.category === $wvFilter);
-  $: orgs = ($settings?.organizations || []);
-  $: rels = ($settings?.relations || []);
+  function buildPrimaryPayload() {
+    return {
+      revision: $apiConfig?.revision,
+      base_url: (localApiCfg.base_url || '').trim(),
+      url_strict: !!localApiCfg.url_strict,
+      model: (localApiCfg.model || '').trim(),
+      api_key: localApiCfg.api_key || '',
+      http_timeout_seconds: Number(localApiCfg.http_timeout_seconds) || 300,
+      max_tokens: Number(localApiCfg.max_tokens) || 16384,
+      context_budget_tokens: Number(localApiCfg.context_budget_tokens) || 128000,
+    };
+  }
 
-  const entityIcons = { character: '👤', organization: '🏛️', worldview: '🌍' };
+  function buildNovelPayload() {
+    const tempNum = Number(localNovelCfg.temperature);
+    return {
+      base_url: (localNovelCfg.base_url || '').trim(),
+      url_strict: !!localNovelCfg.url_strict,
+      model: (localNovelCfg.model || '').trim(),
+      api_key: localNovelCfg.api_key || '',
+      max_tokens: Number(localNovelCfg.max_tokens) || 8192,
+      http_timeout_seconds: Number(localNovelCfg.http_timeout_seconds) || 300,
+      context_budget_tokens: Number(localNovelCfg.context_budget_tokens) || 22000,
+      temperature: Number.isFinite(tempNum) ? tempNum : 0.9,
+    };
+  }
 
-  // 关系双方可选实体（角色 / 组织 / 世界观条目）
-  $: entityOptions = [
-    ...chars.map(c => ({ key: 'character:' + c.id, label: '👤 ' + c.name })),
-    ...orgs.map(o => ({ key: 'organization:' + o.id, label: '🏛️ ' + o.name })),
-    ...allWvs.map(w => ({ key: 'worldview:' + w.id, label: '🌍 ' + w.name })),
-  ];
-
-  $: nameById = (() => {
-    const m = {};
-    chars.forEach(c => m[c.id] = c.name);
-    orgs.forEach(o => m[o.id] = o.name);
-    allWvs.forEach(w => m[w.id] = w.name);
-    return m;
-  })();
-
-  $: catLabels = {
-    geography: $t('config.wv.cat.geography'),
-    faction: $t('config.wv.cat.faction'),
-    rule: $t('config.wv.cat.rule'),
-    history: $t('config.wv.cat.history'),
-    other: $t('config.wv.cat.other'),
-  };
-  $: wvTabs = [
-    ['all', $t('config.wv.cat.all')],
-    ['geography', $t('config.wv.cat.geography')],
-    ['faction', $t('config.wv.cat.faction')],
-    ['rule', $t('config.wv.cat.rule')],
-    ['history', $t('config.wv.cat.history')],
-    ['other', $t('config.wv.cat.other')],
-  ];
+  function applyLocalVllmNovelPreset() {
+    localNovelCfg = {
+      ...localNovelCfg,
+      base_url: 'http://127.0.0.1:18000/v1',
+      url_strict: true,
+      model: 'eva-qwen2.5-32b',
+      max_tokens: 8192,
+      context_budget_tokens: 22000,
+      http_timeout_seconds: 300,
+      temperature: 0.9,
+      api_key: $apiConfig?.novel?.has_api_key ? localNovelCfg.api_key : (localNovelCfg.api_key || 'sk-local'),
+    };
+  }
 
   onMount(async () => {
     try { apiConfig.set(await api('GET', '/api/config/api')); } catch (e) {}
     try { config.set(await api('GET', '/api/config')); } catch (e) {}
-    try { settings.set(await api('GET', '/api/settings')); } catch (e) {}
   });
 
   async function saveAPIConfig() {
     try {
-      const saved = await api('PUT', '/api/config/api', localApiCfg);
+      const saved = await api('PUT', '/api/config/api', buildPrimaryPayload());
       localApiCfg.api_key = '';
       apiConfig.set(saved);
       addToast($t('config.api.saved'), 'success');
@@ -124,11 +217,15 @@
   const apiTestSig = c => JSON.stringify([c.base_url, !!c.url_strict, c.model, c.api_key, c.http_timeout_seconds, c.max_tokens]);
   $: if ($apiTestResult && apiTestSig(localApiCfg) !== $apiTestResult.sig) apiTestResult.set(null);
 
+  const novelTestSig = c => JSON.stringify([c.base_url, !!c.url_strict, c.model, c.api_key, c.http_timeout_seconds, c.max_tokens, c.temperature]);
+  $: if (novelTestResult && novelTestSig(localNovelCfg) !== novelTestResult.sig) novelTestResult = null;
+
   async function testAPIConfig() {
     testingApi = true;
+    const payload = buildPrimaryPayload();
     const sig = apiTestSig(localApiCfg);
     try {
-      const res = await api('POST', '/api/config/api/test', localApiCfg);
+      const res = await api('POST', '/api/config/api/test', payload);
       apiTestResult.set({ ok: true, model: res.model, sig });
       addToast($t('config.api.testOk', { model: res.model }), 'success');
     } catch (e) {
@@ -136,6 +233,33 @@
       addToast(e.message, 'error');
     } finally {
       testingApi = false;
+    }
+  }
+
+  async function saveNovelConfig() {
+    try {
+      const body = novelEnabled
+        ? { revision: $apiConfig?.revision, novel: buildNovelPayload() }
+        : { revision: $apiConfig?.revision, novel: null };
+      const saved = await api('PUT', '/api/config/api', body);
+      localNovelCfg.api_key = '';
+      apiConfig.set(saved);
+      addToast(novelEnabled ? '正文写作专用接口已保存' : '已关闭正文独立分流，恢复跟随大脑层', 'success');
+    } catch (e) { addToast(e.message, 'error'); }
+  }
+
+  async function testNovelConfig() {
+    testingNovel = true;
+    const sig = novelTestSig(localNovelCfg);
+    try {
+      const res = await api('POST', '/api/config/api/test?target=novel', { novel: buildNovelPayload() });
+      novelTestResult = { ok: true, model: res.model, sig };
+      addToast($t('config.api.testOk', { model: res.model }), 'success');
+    } catch (e) {
+      novelTestResult = { ok: false, error: e.message, sig };
+      addToast(e.message, 'error');
+    } finally {
+      testingNovel = false;
     }
   }
 
@@ -169,224 +293,40 @@
     } catch (e) { addToast(e.message, 'error'); }
   }
 
-  function openCharForm(char) {
-    showCharForm = true;
-    if (char) {
-      $editingCharID = char.id;
-      charName = char.name || '';
-      charAge = char.age || '';
-      charAppearance = char.appearance || '';
-      charPersonality = char.personality || '';
-      charBackground = char.background || '';
-      charMotivation = char.motivation || '';
-      charAbilities = char.abilities || '';
-      charNotes = char.notes || '';
-    } else {
-      $editingCharID = null;
-      charName = charAge = charAppearance = charPersonality = charBackground = charMotivation = charAbilities = charNotes = '';
-    }
-  }
-
-  function closeCharForm() {
-    showCharForm = false;
-    $editingCharID = null;
-  }
-
-  async function saveCharacter() {
-    if (!charName.trim()) { addToast($t('config.char.nameRequired'), 'error'); return; }
-    const data = { name: charName.trim(), age: charAge, appearance: charAppearance, personality: charPersonality, background: charBackground, motivation: charMotivation, abilities: charAbilities, notes: charNotes };
-    try {
-      if ($editingCharID) {
-        await api('PUT', '/api/characters/' + $editingCharID, data);
-      } else {
-        await api('POST', '/api/characters', data);
-      }
-      addToast($t('config.char.saved'), 'success');
-      closeCharForm();
-      settings.set(await api('GET', '/api/settings'));
-    } catch (e) { addToast(e.message, 'error'); }
-  }
-
-  async function deleteCharacter(id) {
-    showConfirm($t('config.char.deleteConfirm'), async () => {
-      try {
-        await api('DELETE', '/api/characters/' + id);
-        addToast($t('config.char.deleted'), 'success');
-        settings.set(await api('GET', '/api/settings'));
-      } catch (e) { addToast(e.message, 'error'); }
-    });
-  }
-
-  async function submitCharacters() {
-    if (chars.length === 0) { addToast($t('config.char.noneToSubmit'), 'error'); return; }
-    const lines = chars.map(c => `- ${c.name}${c.age ? ', ' + c.age : ''}${c.personality ? ', ' + c.personality : ''}`).join('\n');
-    await sendToChat($t('config.char.submitMsg', { n: chars.length, lines }));
-    addToast($t('config.char.submitted'), 'success');
-  }
-
-  function openWvForm(item) {
-    showWvForm = true;
-    if (item) {
-      $editingWvID = item.id;
-      wvName = item.name || '';
-      wvCategory = item.category || 'other';
-      wvDescription = item.description || '';
-      wvTags = item.tags || '';
-    } else {
-      $editingWvID = null;
-      wvName = ''; wvCategory = 'other'; wvDescription = ''; wvTags = '';
-    }
-  }
-
-  function closeWvForm() {
-    showWvForm = false;
-    $editingWvID = null;
-  }
-
-  async function saveWorldview() {
-    if (!wvName.trim() || !wvDescription.trim()) { addToast($t('config.wv.requiredFields'), 'error'); return; }
-    const data = { name: wvName.trim(), category: wvCategory, description: wvDescription.trim(), tags: wvTags };
-    try {
-      if ($editingWvID) {
-        await api('PUT', '/api/worldview/' + $editingWvID, data);
-      } else {
-        await api('POST', '/api/worldview', data);
-      }
-      addToast($t('config.wv.saved'), 'success');
-      closeWvForm();
-      settings.set(await api('GET', '/api/settings'));
-    } catch (e) { addToast(e.message, 'error'); }
-  }
-
-  async function deleteWorldview(id) {
-    showConfirm($t('config.wv.deleteConfirm'), async () => {
-      try {
-        await api('DELETE', '/api/worldview/' + id);
-        addToast($t('config.wv.deleted'), 'success');
-        settings.set(await api('GET', '/api/settings'));
-      } catch (e) { addToast(e.message, 'error'); }
-    });
-  }
-
-  async function submitWorldview() {
-    if (allWvs.length === 0) { addToast($t('config.wv.noneToSubmit'), 'error'); return; }
-    const lines = allWvs.map(w => `- [${catLabels[w.category] || w.category}] ${w.name}: ${w.description.slice(0, 50)}`).join('\n');
-    await sendToChat($t('config.wv.submitMsg', { n: allWvs.length, lines }));
-    addToast($t('config.wv.submitted'), 'success');
-  }
-
-  // —— 组织 CRUD ——
-  function openOrgForm(org) {
-    showOrgForm = true;
-    if (org) {
-      editingOrgID = org.id;
-      orgName = org.name || '';
-      orgType = org.type || '';
-      orgDescription = org.description || '';
-      orgMembers = [...(org.members || [])];
-    } else {
-      editingOrgID = null;
-      orgName = orgType = orgDescription = '';
-      orgMembers = [];
-    }
-  }
-
-  function closeOrgForm() {
-    showOrgForm = false;
-    editingOrgID = null;
-  }
-
-  async function saveOrganization() {
-    if (!orgName.trim()) { addToast($t('config.org.nameRequired'), 'error'); return; }
-    const data = { name: orgName.trim(), type: orgType, description: orgDescription, members: orgMembers };
-    try {
-      if (editingOrgID) {
-        await api('PUT', '/api/organizations/' + editingOrgID, data);
-      } else {
-        await api('POST', '/api/organizations', data);
-      }
-      addToast($t('config.org.saved'), 'success');
-      closeOrgForm();
-      settings.set(await api('GET', '/api/settings'));
-    } catch (e) { addToast(e.message, 'error'); }
-  }
-
-  async function deleteOrganization(id) {
-    showConfirm($t('config.org.deleteConfirm'), async () => {
-      try {
-        await api('DELETE', '/api/organizations/' + id);
-        addToast($t('config.org.deleted'), 'success');
-        settings.set(await api('GET', '/api/settings'));
-      } catch (e) { addToast(e.message, 'error'); }
-    });
-  }
-
-  // —— 关系 CRUD ——
-  function parseEntityKey(key) {
-    const i = key.indexOf(':');
-    return { type: key.slice(0, i), id: key.slice(i + 1) };
-  }
-
-  function openRelForm(rel) {
-    showRelForm = true;
-    if (rel) {
-      editingRelID = rel.id;
-      relSource = (rel.source_type || 'character') + ':' + rel.source_id;
-      relTarget = (rel.target_type || 'character') + ':' + rel.target_id;
-      relLabel = rel.label || '';
-    } else {
-      editingRelID = null;
-      relSource = relTarget = '';
-      relLabel = '';
-    }
-  }
-
-  function closeRelForm() {
-    showRelForm = false;
-    editingRelID = null;
-  }
-
-  async function saveRelation() {
-    if (!relSource || !relTarget) { addToast($t('config.rel.bothRequired'), 'error'); return; }
-    if (relSource === relTarget) { addToast($t('config.rel.sameEntity'), 'error'); return; }
-    if (!relLabel.trim()) { addToast($t('config.rel.labelRequired'), 'error'); return; }
-    const s = parseEntityKey(relSource);
-    const tt = parseEntityKey(relTarget);
-    const data = { source_id: s.id, source_type: s.type, target_id: tt.id, target_type: tt.type, label: relLabel.trim() };
-    try {
-      if (editingRelID) {
-        await api('PUT', '/api/relations/' + editingRelID, data);
-      } else {
-        await api('POST', '/api/relations', data);
-      }
-      addToast($t('config.rel.saved'), 'success');
-      closeRelForm();
-      settings.set(await api('GET', '/api/settings'));
-    } catch (e) { addToast(e.message, 'error'); }
-  }
-
-  async function deleteRelation(id) {
-    showConfirm($t('config.rel.deleteConfirm'), async () => {
-      try {
-        await api('DELETE', '/api/relations/' + id);
-        addToast($t('config.rel.deleted'), 'success');
-        settings.set(await api('GET', '/api/settings'));
-      } catch (e) { addToast(e.message, 'error'); }
-    });
-  }
 </script>
 
 <div class="space-y-3">
   <ConfigChangePanel />
-  <!-- API + Story Config: side by side -->
-  <div class="grid grid-cols-2 gap-3">
+  <!-- Dual-Brain API Config: Brain Layer + Prose Layer side by side -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
     <div class="card bg-base-200 shadow-sm">
       <div class="card-body p-4 gap-2">
-        <h3 class="card-title text-base">{$t('config.api.title')}</h3>
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="card-title text-base">{$t('config.api.title')} · 大脑层</h3>
+          <span class="badge badge-sm badge-primary badge-outline">对话助理 / 大纲 / 核查</span>
+        </div>
+        <p class="text-xs text-base-content/55 -mt-1">负责：对话助理工具调度、大纲生成与修改、事实核查、章节摘要、记忆更新。</p>
         <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
           <div class="col-span-2">
+            <span class="text-xs text-base-content/50 mb-0.5 block">服务商模板（选定后自动填充 URL、Model 与推荐 Tokens）</span>
+            <select
+              class="select select-sm select-bordered w-full"
+              value={selectedPresetId}
+              on:change={(e) => applyProviderPreset(e.currentTarget.value)}
+              disabled={$taskRunning || testingApi}
+            >
+              {#each API_PROVIDER_PRESETS as p}
+                <option value={p.id}>{p.label}</option>
+              {/each}
+              <option value="custom">自定义 URL / 其他中转站</option>
+            </select>
+            {#if matchedPreset?.hint}
+              <p class="text-xs text-primary/80 mt-1">{matchedPreset.hint}</p>
+            {/if}
+          </div>
+          <div class="col-span-2">
             <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.baseUrl')}</span>
-            <input type="text" class="input input-sm w-full" bind:value={localApiCfg.base_url} placeholder="https://api.openai.com/v1" disabled={$taskRunning || testingApi} />
+            <input type="text" class="input input-sm w-full" bind:value={localApiCfg.base_url} placeholder="https://api.deepseek.com" disabled={$taskRunning || testingApi} />
             <label class="label cursor-pointer justify-start gap-2 py-1 px-0 min-h-0">
               <input type="checkbox" class="toggle toggle-xs" bind:checked={localApiCfg.url_strict} disabled={$taskRunning || testingApi} />
               <span class="label-text text-xs text-base-content/60">{$t('config.api.urlStrict')}</span>
@@ -398,25 +338,68 @@
               </p>
             {/if}
           </div>
-          <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.model')}</span>
-            <input type="text" class="input input-sm w-full" bind:value={localApiCfg.model} placeholder="gpt-4" disabled={$taskRunning || testingApi} />
+          <div class="col-span-2">
+            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.model')}（可从预设选择，也可手动修改）</span>
+            {#if presetModels.length > 0}
+              <select
+                class="select select-sm select-bordered w-full mb-1.5"
+                value={matchedModelMeta ? matchedModelMeta.id : '__custom__'}
+                on:change={(e) => {
+                  const v = e.currentTarget.value;
+                  if (v !== '__custom__') applyPresetModel(v);
+                }}
+                disabled={$taskRunning || testingApi}
+              >
+                {#each presetModels as m}
+                  <option value={m.id}>{m.label}</option>
+                {/each}
+                <option value="__custom__">手动输入其他模型名...</option>
+              </select>
+            {/if}
+            <input type="text" class="input input-sm w-full" bind:value={localApiCfg.model} placeholder="deepseek-flash" disabled={$taskRunning || testingApi} />
           </div>
           <div>
             <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.timeout')}</span>
             <input type="number" class="input input-sm w-full" bind:value={localApiCfg.http_timeout_seconds} disabled={$taskRunning || testingApi} />
           </div>
           <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.maxTokens')}</span>
-            <input type="number" class="input input-sm w-full" bind:value={localApiCfg.max_tokens} placeholder="{$t('config.api.maxTokens.placeholder')}" disabled={$taskRunning || testingApi} title={$t('config.api.maxTokens.tooltip')} />
+            <div class="flex items-center justify-between mb-0.5">
+              <span class="text-xs text-base-content/50">{$t('config.api.maxTokens')}</span>
+              {#if Number(localApiCfg.max_tokens) !== recommendedMaxTokens}
+                <button
+                  type="button"
+                  class="link link-primary text-xs"
+                  on:click={() => { localApiCfg.max_tokens = recommendedMaxTokens; }}
+                  disabled={$taskRunning || testingApi}
+                >
+                  设为推荐 {recommendedMaxTokens}
+                </button>
+              {/if}
+            </div>
+            <input type="number" class="input input-sm w-full" bind:value={localApiCfg.max_tokens} placeholder="16384" disabled={$taskRunning || testingApi} title={$t('config.api.maxTokens.tooltip')} />
+            <p class="text-[11px] text-base-content/50 mt-0.5">
+              推荐 {recommendedMaxTokens}（写长章节建议 ≥16384，推理模型建议 32000）
+            </p>
           </div>
           <div class="col-span-2">
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.budget')}</span>
-            <input type="number" class="input input-sm w-full" bind:value={localApiCfg.context_budget_tokens} placeholder="900000" disabled={$taskRunning || testingApi} title={$t('config.api.budget.tooltip')} />
+            <div class="flex items-center justify-between mb-0.5">
+              <span class="text-xs text-base-content/50">{$t('config.api.budget')}</span>
+              {#if Number(localApiCfg.context_budget_tokens) !== recommendedBudget}
+                <button
+                  type="button"
+                  class="link link-primary text-xs"
+                  on:click={() => { localApiCfg.context_budget_tokens = recommendedBudget; }}
+                  disabled={$taskRunning || testingApi}
+                >
+                  设为推荐 {recommendedBudget}
+                </button>
+              {/if}
+            </div>
+            <input type="number" class="input input-sm w-full" bind:value={localApiCfg.context_budget_tokens} placeholder="128000" disabled={$taskRunning || testingApi} title={$t('config.api.budget.tooltip')} />
           </div>
           <div class="col-span-2">
             <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.key')}</span>
-            <input type="password" class="input input-sm w-full" bind:value={localApiCfg.api_key} placeholder={$apiConfig?.has_api_key ? '已保存；留空保留' : 'sk-...'} disabled={$taskRunning || testingApi} />
+            <input type="password" class="input input-sm w-full" bind:value={localApiCfg.api_key} placeholder={$apiConfig?.has_api_key ? '已保存密钥；留空保留，输入新值替换' : 'sk-...'} disabled={$taskRunning || testingApi} />
           </div>
         </div>
         {#if $apiTestResult}
@@ -443,33 +426,133 @@
 
     <div class="card bg-base-200 shadow-sm">
       <div class="card-body p-4 gap-2">
-        <h3 class="card-title text-base">{$t('config.story.title')}</h3>
-        {#if hasAccepted}
-          <div class="alert alert-warning text-xs py-1.5 px-3">
-            <span>{$t('config.story.acceptedHint')}</span>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="card-title text-base">正文写作专用接口 · 写作层</h3>
+            <span class="badge badge-sm {savedNovelActive ? 'badge-success' : 'badge-ghost'}">
+              {savedNovelActive ? '已启用独立分流' : '跟随大脑层'}
+            </span>
           </div>
+          <label class="label cursor-pointer gap-2 py-0 px-0 min-h-0">
+            <span class="label-text text-xs">启用独立分流</span>
+            <input type="checkbox" class="toggle toggle-xs toggle-success" bind:checked={novelEnabled} disabled={$taskRunning || testingNovel} />
+          </label>
+        </div>
+        <p class="text-xs text-base-content/55 -mt-1">负责：章节正文写作、整章重写、局部润色、章节字数调整。</p>
+
+        {#if novelEnabled}
+          <div class="flex justify-end">
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost text-primary"
+              on:click={applyLocalVllmNovelPreset}
+              disabled={$taskRunning || testingNovel}
+            >
+              填入本地 / Vast.ai vLLM 模板
+            </button>
+          </div>
+          <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
+            <div class="col-span-2">
+              <span class="text-xs text-base-content/50 mb-0.5 block">正文 Base URL</span>
+              <input type="text" class="input input-sm w-full" bind:value={localNovelCfg.base_url} placeholder="http://127.0.0.1:18000/v1" disabled={$taskRunning || testingNovel} />
+              <label class="label cursor-pointer justify-start gap-2 py-1 px-0 min-h-0">
+                <input type="checkbox" class="toggle toggle-xs" bind:checked={localNovelCfg.url_strict} disabled={$taskRunning || testingNovel} />
+                <span class="label-text text-xs text-base-content/60">{$t('config.api.urlStrict')}</span>
+              </label>
+              {#if resolvedNovelChatURL}
+                <p class="text-xs text-base-content/50 break-all">
+                  {$t('config.api.resolvedUrl')}: <code class="font-mono text-primary/80">{resolvedNovelChatURL}</code>
+                </p>
+              {/if}
+            </div>
+            <div class="col-span-2">
+              <span class="text-xs text-base-content/50 mb-0.5 block">写作模型 (Model)</span>
+              <input type="text" class="input input-sm w-full" bind:value={localNovelCfg.model} placeholder="eva-qwen2.5-32b" disabled={$taskRunning || testingNovel} />
+            </div>
+            <div>
+              <span class="text-xs text-base-content/50 mb-0.5 block">最大输出 Tokens</span>
+              <input type="number" class="input input-sm w-full" bind:value={localNovelCfg.max_tokens} placeholder="8192" disabled={$taskRunning || testingNovel} />
+            </div>
+            <div>
+              <span class="text-xs text-base-content/50 mb-0.5 block">上下文预算 Tokens</span>
+              <input type="number" class="input input-sm w-full" bind:value={localNovelCfg.context_budget_tokens} placeholder="22000" disabled={$taskRunning || testingNovel} />
+            </div>
+            <div>
+              <span class="text-xs text-base-content/50 mb-0.5 block">温度 (Temperature)</span>
+              <input type="number" step="0.05" min="0" max="2" class="input input-sm w-full" bind:value={localNovelCfg.temperature} placeholder="0.9" disabled={$taskRunning || testingNovel} />
+            </div>
+            <div>
+              <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.api.timeout')}</span>
+              <input type="number" class="input input-sm w-full" bind:value={localNovelCfg.http_timeout_seconds} placeholder="300" disabled={$taskRunning || testingNovel} />
+            </div>
+            <div class="col-span-2">
+              <span class="text-xs text-base-content/50 mb-0.5 block">正文 API Key</span>
+              <input type="password" class="input input-sm w-full" bind:value={localNovelCfg.api_key} placeholder={$apiConfig?.novel?.has_api_key ? '已保存密钥；留空保留，输入新值替换' : '本地 vLLM 可填 sk-local'} disabled={$taskRunning || testingNovel} />
+            </div>
+          </div>
+          <p class="text-[11px] text-base-content/50">高级采样参数（如 min_p / repetition_penalty）保存在 api.json 中，保存本卡片时自动保留。</p>
+          {#if novelTestResult}
+            <div class="text-xs rounded-md border px-2.5 py-1.5 {novelTestResult.ok ? 'border-success/40 bg-success/10 text-success' : 'border-error/40 bg-error/10 text-error'}">
+              {#if novelTestResult.ok}
+                ✓ {$t('config.api.testResultOk', { model: novelTestResult.model })}
+              {:else}
+                ✕ {$t('config.api.testResultFail', { error: novelTestResult.error })}
+              {/if}
+            </div>
+          {/if}
+          <div class="flex justify-end gap-2 mt-auto">
+            <button class="btn btn-xs {novelTestResult ? (novelTestResult.ok ? 'btn-success btn-outline' : 'btn-error btn-outline') : 'btn-outline'}" on:click={testNovelConfig} disabled={$taskRunning || testingNovel}>
+              {#if testingNovel}
+                <span class="loading loading-spinner loading-xs"></span>{$t('config.api.testing')}
+              {:else}
+                测试正文连接
+              {/if}
+            </button>
+            <button class="btn btn-primary btn-xs" on:click={saveNovelConfig} disabled={$taskRunning || testingNovel}>保存写作层</button>
+          </div>
+        {:else}
+          <div class="alert text-xs py-2.5 px-3 bg-base-300/60 border border-base-content/10">
+            <span>未开启独立分流。章节正文将直接使用左侧大脑层主接口模型；打开右上角开关可为正文单独指定模型（如 Vast.ai 全精度 EVA-Qwen2.5-32B）。</span>
+          </div>
+          {#if savedNovelActive}
+            <div class="flex justify-end mt-auto">
+              <button class="btn btn-warning btn-xs" on:click={saveNovelConfig} disabled={$taskRunning || testingNovel}>保存（关闭正文分流）</button>
+            </div>
+          {/if}
         {/if}
-        <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
-          <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.type')}</span>
-            <input type="text" class="input input-sm w-full" bind:value={localStoryCfg.type} placeholder={$t('config.story.type.placeholder')} disabled={$taskRunning} />
-          </div>
-          <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.titleField')}</span>
-            <input type="text" class="input input-sm w-full" bind:value={localStoryCfg.title} placeholder={$t('config.story.title.placeholder')} disabled={$taskRunning} />
-          </div>
-          <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.chapterCount')}</span>
-            <input type="number" class="input input-sm w-full" bind:value={localStoryCfg.chapter_count} disabled={$taskRunning} />
-          </div>
-          <div>
-            <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.targetWords')}</span>
-            <input type="number" class="input input-sm w-full" bind:value={localStoryCfg.target_words_per_chapter} disabled={$taskRunning} />
-          </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Story Config -->
+  <div class="card bg-base-200 shadow-sm">
+    <div class="card-body p-4 gap-2">
+      <h3 class="card-title text-base">{$t('config.story.title')}</h3>
+      {#if hasAccepted}
+        <div class="alert alert-warning text-xs py-1.5 px-3">
+          <span>{$t('config.story.acceptedHint')}</span>
         </div>
-        <div class="flex justify-end">
-          <button class="btn btn-primary btn-xs" on:click={saveStoryConfig} disabled={$taskRunning}>{$t('common.save')}</button>
+      {/if}
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-x-3 gap-y-1.5">
+        <div>
+          <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.type')}</span>
+          <input type="text" class="input input-sm w-full" bind:value={localStoryCfg.type} placeholder={$t('config.story.type.placeholder')} disabled={$taskRunning} />
         </div>
+        <div>
+          <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.titleField')}</span>
+          <input type="text" class="input input-sm w-full" bind:value={localStoryCfg.title} placeholder={$t('config.story.title.placeholder')} disabled={$taskRunning} />
+        </div>
+        <div>
+          <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.chapterCount')}</span>
+          <input type="number" class="input input-sm w-full" bind:value={localStoryCfg.chapter_count} disabled={$taskRunning} />
+        </div>
+        <div>
+          <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.story.targetWords')}</span>
+          <input type="number" class="input input-sm w-full" bind:value={localStoryCfg.target_words_per_chapter} disabled={$taskRunning} />
+        </div>
+      </div>
+      <div class="flex justify-end">
+        <button class="btn btn-primary btn-xs" on:click={saveStoryConfig} disabled={$taskRunning}>{$t('common.save')}</button>
       </div>
     </div>
   </div>
@@ -492,331 +575,14 @@
     </div>
   </div>
 
-  <!-- Story Synopsis -->
+  <!-- 设定入口提示 -->
   <div class="card bg-base-200 shadow-sm">
-    <div class="card-body p-4 gap-2">
-      <h3 class="card-title text-base">{$t('config.synopsis.title')}</h3>
-      <textarea class="textarea w-full h-40 text-base" bind:value={localStoryCfg.story_synopsis} placeholder={$t('config.synopsis.placeholder')} disabled={$taskRunning}></textarea>
-      <div class="flex justify-end">
-        <button class="btn btn-primary btn-xs" on:click={saveStoryConfig} disabled={$taskRunning}>{$t('common.save')}</button>
+    <div class="card-body p-4 flex-row items-center justify-between gap-2">
+      <div>
+        <h3 class="text-sm font-semibold">📚 故事梗概、核心规则与人物/世界观设定已独立拆分</h3>
+        <p class="text-xs text-base-content/55">前往「设定」页管理故事梗概、AI 提炼的核心数值/硬禁令、角色、世界观、组织与关系。</p>
       </div>
-    </div>
-  </div>
-
-  <!-- Characters -->
-  <div class="card bg-base-200 shadow-sm">
-    <div class="card-body p-4 gap-2">
-      <!-- svelte-ignore a11y-click-events-have-key-events -->
-      <!-- svelte-ignore a11y-no-static-element-interactions -->
-      <div class="flex justify-between items-center cursor-pointer select-none" on:click={() => charCollapse = !charCollapse}>
-        <h3 class="card-title text-base">{$t('config.char.title')} <span class="text-xs font-normal text-base-content/40">({chars.length})</span></h3>
-        <svg class="w-4 h-4 text-base-content/40 transition-transform" class:rotate-180={charCollapse} viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
-      </div>
-      {#if !charCollapse}
-        <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2">
-          {#if chars.length === 0}
-            <p class="text-xs text-base-content/40 col-span-full py-2">{$t('config.char.empty')}</p>
-          {:else}
-            {#each chars as c}
-              <div class="flex items-start gap-2.5 bg-base-300 rounded-lg p-2.5 group">
-                <div class="w-8 h-8 rounded-full bg-primary/20 text-primary flex items-center justify-center text-xs font-bold shrink-0">{stripNameMarks(c.name)[0]}</div>
-                <div class="flex-1 min-w-0">
-                  <div class="text-sm font-medium truncate">{stripNameMarks(c.name)}</div>
-                  <div class="text-xs text-base-content/40 line-clamp-1">{c.personality || c.background || c.age || ''}</div>
-                </div>
-                <div class="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                  <button class="btn btn-ghost btn-xs px-1" on:click={() => openCharForm(c)} disabled={$taskRunning}>{$t('common.edit')}</button>
-                  <button class="btn btn-ghost btn-xs px-1 text-error" on:click={() => deleteCharacter(c.id)} disabled={$taskRunning}>{$t('common.delete')}</button>
-                </div>
-              </div>
-            {/each}
-          {/if}
-        </div>
-
-        {#if showCharForm}
-          <div class="bg-base-300 rounded-lg p-3 space-y-2 mt-1">
-            <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.name')}</span>
-                <input type="text" class="input input-sm w-full" bind:value={charName} disabled={$taskRunning} />
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.age')}</span>
-                <input type="text" class="input input-sm w-full" bind:value={charAge} disabled={$taskRunning} />
-              </div>
-            </div>
-            <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.appearance')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charAppearance} disabled={$taskRunning}></textarea>
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.personality')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charPersonality} disabled={$taskRunning}></textarea>
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.background')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charBackground} disabled={$taskRunning}></textarea>
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.motivation')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charMotivation} disabled={$taskRunning}></textarea>
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.abilities')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charAbilities} disabled={$taskRunning}></textarea>
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.char.notes')}</span>
-                <textarea class="textarea textarea-sm w-full h-14 text-sm" bind:value={charNotes} disabled={$taskRunning}></textarea>
-              </div>
-            </div>
-            <div class="flex gap-1.5">
-              <button class="btn btn-success btn-xs" on:click={saveCharacter} disabled={$taskRunning}>{$t('config.char.save')}</button>
-              <button class="btn btn-ghost btn-xs" on:click={closeCharForm}>{$t('common.cancel')}</button>
-            </div>
-          </div>
-        {/if}
-
-        <div class="flex gap-1.5">
-          <button class="btn btn-primary btn-xs" on:click={() => openCharForm(null)} disabled={$taskRunning}>{$t('config.char.create')}</button>
-          {#if chars.length > 0}
-            <button class="btn btn-accent btn-xs" on:click={submitCharacters} disabled={$taskRunning}>{$t('config.char.submit')}</button>
-          {/if}
-        </div>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Worldview -->
-  <div class="card bg-base-200 shadow-sm">
-    <div class="card-body p-4 gap-2">
-      <!-- svelte-ignore a11y-click-events-have-key-events -->
-      <!-- svelte-ignore a11y-no-static-element-interactions -->
-      <div class="flex justify-between items-center cursor-pointer select-none" on:click={() => wvCollapse = !wvCollapse}>
-        <h3 class="card-title text-base">{$t('config.wv.title')} <span class="text-xs font-normal text-base-content/40">({filteredWvs.length})</span></h3>
-        <svg class="w-4 h-4 text-base-content/40 transition-transform" class:rotate-180={wvCollapse} viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
-      </div>
-      {#if !wvCollapse}
-        <div class="tabs tabs-box tabs-xs bg-base-300 w-fit">
-          {#each wvTabs as [cat, label]}
-            <button class="tab tab-xs {$wvFilter === cat ? 'tab-active' : ''}" on:click={() => wvFilter.set(cat)}>
-              {label}
-            </button>
-          {/each}
-        </div>
-
-        <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2">
-          {#if filteredWvs.length === 0}
-            <p class="text-xs text-base-content/40 col-span-full py-2">{$t('config.wv.empty')}</p>
-          {:else}
-            {#each filteredWvs as w}
-              <div class="flex items-start gap-2.5 bg-base-300 rounded-lg p-2.5 group">
-                <div class="w-8 h-8 rounded-lg bg-accent/20 text-accent flex items-center justify-center text-xs font-bold shrink-0">{w.name[0]}</div>
-                <div class="flex-1 min-w-0">
-                  <div class="text-sm font-medium truncate">{w.name} <span class="text-xs font-normal text-base-content/30">[{catLabels[w.category] || w.category}]</span></div>
-                  <div class="text-xs text-base-content/40 line-clamp-1">{w.description}</div>
-                </div>
-                <div class="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                  <button class="btn btn-ghost btn-xs px-1" on:click={() => openWvForm(w)} disabled={$taskRunning}>{$t('common.edit')}</button>
-                  <button class="btn btn-ghost btn-xs px-1 text-error" on:click={() => deleteWorldview(w.id)} disabled={$taskRunning}>{$t('common.delete')}</button>
-                </div>
-              </div>
-            {/each}
-          {/if}
-        </div>
-
-        {#if showWvForm}
-          <div class="bg-base-300 rounded-lg p-3 space-y-2 mt-1">
-            <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.wv.name')}</span>
-                <input type="text" class="input input-sm w-full" bind:value={wvName} disabled={$taskRunning} />
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.wv.category')}</span>
-                <select class="select select-sm w-full" bind:value={wvCategory} disabled={$taskRunning}>
-                  <option value="geography">{$t('config.wv.cat.geography')}</option>
-                  <option value="faction">{$t('config.wv.cat.faction')}</option>
-                  <option value="rule">{$t('config.wv.cat.rule')}</option>
-                  <option value="history">{$t('config.wv.cat.history')}</option>
-                  <option value="other">{$t('config.wv.cat.other')}</option>
-                </select>
-              </div>
-            </div>
-            <div>
-              <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.wv.description')}</span>
-              <textarea class="textarea textarea-sm w-full h-16 text-sm" bind:value={wvDescription} disabled={$taskRunning}></textarea>
-            </div>
-            <div>
-              <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.wv.tags')}</span>
-              <input type="text" class="input input-sm w-full" bind:value={wvTags} placeholder={$t('config.wv.tags.placeholder')} disabled={$taskRunning} />
-            </div>
-            <div class="flex gap-1.5">
-              <button class="btn btn-success btn-xs" on:click={saveWorldview} disabled={$taskRunning}>{$t('common.save')}</button>
-              <button class="btn btn-ghost btn-xs" on:click={closeWvForm}>{$t('common.cancel')}</button>
-            </div>
-          </div>
-        {/if}
-
-        <div class="flex gap-1.5">
-          <button class="btn btn-primary btn-xs" on:click={() => openWvForm(null)} disabled={$taskRunning}>{$t('config.wv.create')}</button>
-          {#if allWvs.length > 0}
-            <button class="btn btn-accent btn-xs" on:click={submitWorldview} disabled={$taskRunning}>{$t('config.wv.submit')}</button>
-          {/if}
-        </div>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Organizations -->
-  <div class="card bg-base-200 shadow-sm">
-    <div class="card-body p-4 gap-2">
-      <!-- svelte-ignore a11y-click-events-have-key-events -->
-      <!-- svelte-ignore a11y-no-static-element-interactions -->
-      <div class="flex justify-between items-center cursor-pointer select-none" on:click={() => orgCollapse = !orgCollapse}>
-        <h3 class="card-title text-base">{$t('config.org.title')} <span class="text-xs font-normal text-base-content/40">({orgs.length})</span></h3>
-        <svg class="w-4 h-4 text-base-content/40 transition-transform" class:rotate-180={orgCollapse} viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
-      </div>
-      {#if !orgCollapse}
-        <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2">
-          {#if orgs.length === 0}
-            <p class="text-xs text-base-content/40 col-span-full py-2">{$t('config.org.empty')}</p>
-          {:else}
-            {#each orgs as o}
-              <div class="flex items-start gap-2.5 bg-base-300 rounded-lg p-2.5 group">
-                <div class="w-8 h-8 rounded-lg bg-warning/20 text-warning flex items-center justify-center text-xs font-bold shrink-0">{o.name[0]}</div>
-                <div class="flex-1 min-w-0">
-                  <div class="text-sm font-medium truncate">{o.name} {#if o.type}<span class="text-xs font-normal text-base-content/30">[{o.type}]</span>{/if}</div>
-                  <div class="text-xs text-base-content/40 line-clamp-1">{o.description || ''}</div>
-                  {#if (o.members || []).length > 0}
-                    <div class="text-xs text-base-content/35 line-clamp-1 mt-0.5">{$t('config.org.membersList', { names: (o.members || []).map(id => nameById[id] || id).join(', ') })}</div>
-                  {/if}
-                </div>
-                <div class="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                  <button class="btn btn-ghost btn-xs px-1" on:click={() => openOrgForm(o)} disabled={$taskRunning}>{$t('common.edit')}</button>
-                  <button class="btn btn-ghost btn-xs px-1 text-error" on:click={() => deleteOrganization(o.id)} disabled={$taskRunning}>{$t('common.delete')}</button>
-                </div>
-              </div>
-            {/each}
-          {/if}
-        </div>
-
-        {#if showOrgForm}
-          <div class="bg-base-300 rounded-lg p-3 space-y-2 mt-1">
-            <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.org.name')}</span>
-                <input type="text" class="input input-sm w-full" bind:value={orgName} disabled={$taskRunning} />
-              </div>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.org.type')}</span>
-                <input type="text" class="input input-sm w-full" bind:value={orgType} placeholder={$t('config.org.type.placeholder')} disabled={$taskRunning} />
-              </div>
-            </div>
-            <div>
-              <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.org.description')}</span>
-              <textarea class="textarea textarea-sm w-full h-16 text-sm" bind:value={orgDescription} disabled={$taskRunning}></textarea>
-            </div>
-            {#if chars.length > 0}
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.org.members')}</span>
-                <div class="flex flex-wrap gap-x-3 gap-y-1">
-                  {#each chars as c}
-                    <label class="flex items-center gap-1 cursor-pointer text-sm">
-                      <input type="checkbox" class="checkbox checkbox-xs" bind:group={orgMembers} value={c.id} disabled={$taskRunning} />
-                      {c.name}
-                    </label>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-            <div class="flex gap-1.5">
-              <button class="btn btn-success btn-xs" on:click={saveOrganization} disabled={$taskRunning}>{$t('config.org.save')}</button>
-              <button class="btn btn-ghost btn-xs" on:click={closeOrgForm}>{$t('common.cancel')}</button>
-            </div>
-          </div>
-        {/if}
-
-        <div class="flex gap-1.5">
-          <button class="btn btn-primary btn-xs" on:click={() => openOrgForm(null)} disabled={$taskRunning}>{$t('config.org.create')}</button>
-        </div>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Relations -->
-  <div class="card bg-base-200 shadow-sm">
-    <div class="card-body p-4 gap-2">
-      <!-- svelte-ignore a11y-click-events-have-key-events -->
-      <!-- svelte-ignore a11y-no-static-element-interactions -->
-      <div class="flex justify-between items-center cursor-pointer select-none" on:click={() => relCollapse = !relCollapse}>
-        <h3 class="card-title text-base">{$t('config.rel.title')} <span class="text-xs font-normal text-base-content/40">({rels.length})</span></h3>
-        <svg class="w-4 h-4 text-base-content/40 transition-transform" class:rotate-180={relCollapse} viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
-      </div>
-      {#if !relCollapse}
-        <div class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2">
-          {#if rels.length === 0}
-            <p class="text-xs text-base-content/40 col-span-full py-2">{$t('config.rel.empty')}</p>
-          {:else}
-            {#each rels as r}
-              <div class="flex items-center gap-2 bg-base-300 rounded-lg p-2.5 group">
-                <div class="flex-1 min-w-0 text-sm flex items-center gap-1.5 flex-wrap">
-                  <span class="font-medium">{entityIcons[r.source_type] || ''} {nameById[r.source_id] || r.source_id}</span>
-                  <span class="badge badge-xs badge-secondary">{r.label}</span>
-                  <span class="text-base-content/40">→</span>
-                  <span class="font-medium">{entityIcons[r.target_type] || ''} {nameById[r.target_id] || r.target_id}</span>
-                </div>
-                <div class="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                  <button class="btn btn-ghost btn-xs px-1" on:click={() => openRelForm(r)} disabled={$taskRunning}>{$t('common.edit')}</button>
-                  <button class="btn btn-ghost btn-xs px-1 text-error" on:click={() => deleteRelation(r.id)} disabled={$taskRunning}>{$t('common.delete')}</button>
-                </div>
-              </div>
-            {/each}
-          {/if}
-        </div>
-
-        {#if showRelForm}
-          <div class="bg-base-300 rounded-lg p-3 space-y-2 mt-1">
-            <div class="grid grid-cols-[1fr_auto_1fr] gap-2 items-end">
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.rel.source')}</span>
-                <select class="select select-sm w-full" bind:value={relSource} disabled={$taskRunning}>
-                  <option value="" disabled>{$t('config.rel.entityHint')}</option>
-                  {#each entityOptions as opt}
-                    <option value={opt.key}>{opt.label}</option>
-                  {/each}
-                </select>
-              </div>
-              <span class="text-base-content/40 pb-1.5">→</span>
-              <div>
-                <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.rel.target')}</span>
-                <select class="select select-sm w-full" bind:value={relTarget} disabled={$taskRunning}>
-                  <option value="" disabled>{$t('config.rel.entityHint')}</option>
-                  {#each entityOptions as opt}
-                    <option value={opt.key}>{opt.label}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-            <div>
-              <span class="text-xs text-base-content/50 mb-0.5 block">{$t('config.rel.label')}</span>
-              <input type="text" class="input input-sm w-full" bind:value={relLabel} placeholder={$t('config.rel.label.placeholder')} disabled={$taskRunning} />
-            </div>
-            <div class="flex gap-1.5">
-              <button class="btn btn-success btn-xs" on:click={saveRelation} disabled={$taskRunning}>{$t('config.rel.save')}</button>
-              <button class="btn btn-ghost btn-xs" on:click={closeRelForm}>{$t('common.cancel')}</button>
-            </div>
-          </div>
-        {/if}
-
-        <div class="flex gap-1.5">
-          <button class="btn btn-primary btn-xs" on:click={() => openRelForm(null)} disabled={$taskRunning || entityOptions.length < 2}>{$t('config.rel.create')}</button>
-          {#if entityOptions.length < 2}
-            <span class="text-xs text-base-content/35 self-center">{$t('config.rel.needTwo')}</span>
-          {/if}
-        </div>
-      {/if}
+      <button class="btn btn-primary btn-xs shrink-0" on:click={() => navigate('settings')}>前往「设定」页 →</button>
     </div>
   </div>
 </div>

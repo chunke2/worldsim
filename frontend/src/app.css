@@ -37,6 +37,39 @@
   --noise: 0;
 }
 
+/* 深色「水墨夜」主题 */
+[data-theme="night"] {
+  color-scheme: dark;
+  --color-base-100: oklch(21% 0.012 60);
+  --color-base-200: oklch(26% 0.014 60);
+  --color-base-300: oklch(32% 0.016 60);
+  --color-base-content: oklch(92% 0.02 90);
+  --color-primary: oklch(70% 0.09 40);
+  --color-primary-content: oklch(20% 0.02 60);
+  --color-secondary: oklch(68% 0.07 210);
+  --color-secondary-content: oklch(20% 0.02 60);
+  --color-accent: oklch(72% 0.14 40);
+  --color-accent-content: oklch(20% 0.02 60);
+  --color-neutral: #b8a98c;
+  --color-neutral-content: oklch(20% 0.02 60);
+  --color-info: oklch(70% 0.08 210);
+  --color-info-content: oklch(20% 0.02 60);
+  --color-success: oklch(70% 0.11 150);
+  --color-success-content: oklch(20% 0.02 60);
+  --color-warning: oklch(78% 0.14 70);
+  --color-warning-content: oklch(20% 0.02 60);
+  --color-error: oklch(72% 0.15 25);
+  --color-error-content: oklch(20% 0.02 60);
+}
+
+[data-theme="night"] body {
+  color: oklch(88% 0.02 90);
+  background:
+    radial-gradient(1100px 500px at 12% -5%, rgba(180, 140, 90, 0.07), transparent),
+    radial-gradient(900px 500px at 95% 0%, rgba(200, 160, 110, 0.05), transparent),
+    oklch(18% 0.012 60);
+}
+
 @theme {
   --font-sans: "Inter", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
   --font-serif: "Noto Serif", "Noto Serif SC", ui-serif, Georgia, serif;

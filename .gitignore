@@ -1,5 +1,7 @@
 # ===== 安全：绝不提交密钥 =====
 api.json
+api.json.*
+*.bak
 img.json
 *.key
 *.pem

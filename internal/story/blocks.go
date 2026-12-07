@@ -200,6 +200,7 @@ func ReviseBlockAction(ctx context.Context, apiCfg *config.APIConfig, cfg *confi
 		"UserFeedback":     feedbackForAI,
 	})
 	userPrompt = appendIfMissingPlaceholder(cfg.Prompts.ChapterSegmentRevision, userPrompt, "{{.WritingPOV}}", formatWritingPOVBlock(cfg.Story.WritingPOV, lang))
+	userPrompt = appendRevisionAuthoritativeContext(userPrompt, cfg, state, ch.Outline+"\n"+original)
 
 	systemPrompt := state.CorePrompt
 	if systemPrompt == "" {
@@ -207,7 +208,7 @@ func ReviseBlockAction(ctx context.Context, apiCfg *config.APIConfig, cfg *confi
 	}
 	systemPrompt += i18n.SystemPromptFor(lang, "chapter_revision_suffix")
 
-	rawResp := llm.CallAPIWithRetryLog(ctx, apiCfg, systemPrompt, userPrompt, logger)
+	rawResp := llm.CallAPIWithRetryLog(ctx, proseAPIConfig(apiCfg), systemPrompt, userPrompt, logger)
 	if rawResp == "" {
 		return fmt.Errorf("block 修订 API 调用失败或被取消")
 	}

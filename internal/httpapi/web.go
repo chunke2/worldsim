@@ -65,6 +65,7 @@ func StartWebServer(apiCfg *config.APIConfig, apiCfgPath string, logger *sse.Log
 	mux.HandleFunc("POST /api/search", h.PostSearch)
 
 	mux.HandleFunc("POST /api/outline/generate", h.PostOutlineGenerate)
+	mux.HandleFunc("POST /api/outline/parse-file", h.PostOutlineParseFile)
 	mux.HandleFunc("POST /api/outline/confirm", h.PostOutlineConfirm)
 	mux.HandleFunc("POST /api/outline/revise", h.PostOutlineRevise)
 	mux.HandleFunc("POST /api/outline/generate-continuation", h.PostOutlineGenerateContinuation)
@@ -72,6 +73,8 @@ func StartWebServer(apiCfg *config.APIConfig, apiCfgPath string, logger *sse.Log
 	mux.HandleFunc("PUT /api/outline/{num}", h.PutChapterOutline)
 	mux.HandleFunc("POST /api/arcs/skeleton", h.PostArcSkeleton)
 	mux.HandleFunc("POST /api/arcs/{id}/outline", h.PostArcOutline)
+	mux.HandleFunc("PUT /api/arcs/{id}", h.PutArcMeta)
+	mux.HandleFunc("POST /api/arcs/{id}/parse-file", h.PostArcParseFile)
 	mux.HandleFunc("POST /api/arcs/append", h.PostArcAppend)
 
 	mux.HandleFunc("GET /api/chapters/{num}", h.GetChapterContent)
@@ -109,6 +112,9 @@ func StartWebServer(apiCfg *config.APIConfig, apiCfgPath string, logger *sse.Log
 
 	mux.HandleFunc("POST /api/settings/reconcile", h.PostSettingsReconcile)
 	mux.HandleFunc("GET /api/settings", h.GetSettings)
+	mux.HandleFunc("POST /api/settings/extract-rules", h.PostSettingsExtractRules)
+	mux.HandleFunc("POST /api/settings/parse-file", h.PostSettingsParseFile)
+	mux.HandleFunc("POST /api/settings/batch-delete", h.PostSettingsBatchDelete)
 	mux.HandleFunc("POST /api/settings/ai-generate", h.PostSettingsAIGenerate)
 	mux.HandleFunc("POST /api/settings/polish", h.PostSettingsPolish)
 
@@ -123,6 +129,10 @@ func StartWebServer(apiCfg *config.APIConfig, apiCfgPath string, logger *sse.Log
 	mux.HandleFunc("POST /api/organizations", h.PostOrganization)
 	mux.HandleFunc("PUT /api/organizations/{id}", h.PutOrganization)
 	mux.HandleFunc("DELETE /api/organizations/{id}", h.DeleteOrganization)
+
+	mux.HandleFunc("POST /api/scenes", h.PostScene)
+	mux.HandleFunc("PUT /api/scenes/{id}", h.PutScene)
+	mux.HandleFunc("DELETE /api/scenes/{id}", h.DeleteScene)
 
 	mux.HandleFunc("POST /api/relations", h.PostRelation)
 	mux.HandleFunc("PUT /api/relations/{id}", h.PutRelation)
@@ -149,6 +159,27 @@ func StartWebServer(apiCfg *config.APIConfig, apiCfgPath string, logger *sse.Log
 	mux.HandleFunc("GET /api/chat/sessions/{id}", h.GetChatSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{id}", h.DeleteChatSession)
 	mux.HandleFunc("POST /api/chat/sessions/{id}/messages", h.PostChatMessage)
+	mux.HandleFunc("POST /api/chat/extract-file", h.PostChatExtractFile)
+
+	mux.HandleFunc("GET /api/docs", h.GetDocs)
+	mux.HandleFunc("POST /api/docs", h.PostDocs)
+	mux.HandleFunc("GET /api/docs/{name}", h.GetDoc)
+	mux.HandleFunc("PUT /api/docs/{name}", h.PutDoc)
+	mux.HandleFunc("DELETE /api/docs/{name}", h.DeleteDoc)
+	mux.HandleFunc("POST /api/docs/{name}/apply", h.PostDocApply)
+
+	mux.HandleFunc("GET /api/codex", h.GetCodex)
+	mux.HandleFunc("POST /api/codex/parse-file", h.PostCodexParseFile)
+	mux.HandleFunc("POST /api/codex/batch-delete", h.PostCodexBatchDelete)
+	mux.HandleFunc("POST /api/codex/glossary", h.PostCodexGlossary)
+	mux.HandleFunc("PUT /api/codex/glossary/{id}", h.PutCodexGlossary)
+	mux.HandleFunc("DELETE /api/codex/glossary/{id}", h.DeleteCodexGlossary)
+	mux.HandleFunc("POST /api/codex/power", h.PostCodexPower)
+	mux.HandleFunc("PUT /api/codex/power/{id}", h.PutCodexPower)
+	mux.HandleFunc("DELETE /api/codex/power/{id}", h.DeleteCodexPower)
+	mux.HandleFunc("POST /api/codex/ability", h.PostCodexAbility)
+	mux.HandleFunc("PUT /api/codex/ability/{id}", h.PutCodexAbility)
+	mux.HandleFunc("DELETE /api/codex/ability/{id}", h.DeleteCodexAbility)
 
 	mux.HandleFunc("GET /api/events", h.SSEHandler)
 
